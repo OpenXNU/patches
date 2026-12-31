@@ -8,7 +8,7 @@ body:
       label: Area
       options:
         - Kernel patches
-        - xpatch patches
+        - macOS patches
         - Build scripts
     validations:
       required: true

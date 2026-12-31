@@ -11,7 +11,7 @@ xpatch:
 library:
 	@test -n "$(INPUT)" || { echo "usage: make library INPUT=path/to/library.dylib" >&2; exit 1; }
 	mkdir -p build/libraries
-	xpatch build "$(INPUT)" xpatch-patches "build/libraries/$(notdir $(INPUT))"
+	xpatch build "$(INPUT)" macos-patches "build/libraries/$(notdir $(INPUT))"
 
 clean:
 	rm -rf build

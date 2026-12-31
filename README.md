@@ -3,7 +3,7 @@
 A collection of patches designed to make macOS run on Xpatch and PureDarwin.
 
 * `kernel-patches` is applied to [PureDarwin](https://github.com/PureDarwin/PureDarwin)
-* `xpatch-patches` is applied to macOS libraries with [xpatch](https://github.com/OpenXNU/xpatch)
+* `macos-patches` is applied to macOS libraries with [xpatch](https://github.com/OpenXNU/xpatch)
 
 ## Building
 
@@ -40,3 +40,5 @@ This project is licensed under the [MIT License](LICENSE).
 The kernel patches are under the license of the files they change. Some of them contain parts of XNU, IOHIDFamily and IOGraphics, which Apple released under the [Apple Public Source License 2.0](LICENSES/APSL-2.0.txt). PureDarwin's own files are under [MPL-2.0](LICENSES/MPL-2.0.txt) or [BSD-2-Clause](LICENSES/BSD-2-Clause.txt).
 
 No proprietary Apple code is included in this repository.
+
+This project is not affiliated with Apple Inc. macOS is a trademark of Apple Inc.
