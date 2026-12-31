@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/logo-dark.svg">
+  <img src=".github/logo-light.svg" alt="OpenXNU" width="320">
+</picture>
+
 # OpenXNU Patches
 
 A collection of patches designed to make macOS run on Xpatch and PureDarwin.
