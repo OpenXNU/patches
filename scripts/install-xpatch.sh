@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+repo=https://github.com/OpenXNU/xpatch.git
+rev=3a676633c5ade46b8bf2b3aee9da1e16c5e1dbca
+
+missing=
+for tool in cargo git clang ld64.lld; do
+	command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+if [ -n "$missing" ]; then
+	echo "error: not found:$missing" >&2
+	echo "xpatch needs Rust 1.88 or later and LLVM 21." >&2
+	exit 1
+fi
+
+cargo install --locked --git "$repo" --rev "$rev" xpatch
