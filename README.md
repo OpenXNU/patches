@@ -12,31 +12,15 @@ A collection of patches designed to make macOS run on Xpatch and PureDarwin.
 
 ## Building
 
-### Kernel
-
-You will need [Nix](https://nixos.org/download) and Git.
+You will need Git, [Nix](https://nixos.org/download), Rust 1.88 or later and LLVM 21 (`clang` and `ld64.lld`).
 
 ```shell
 make
 ```
 
-This downloads PureDarwin, applies the patches and builds the kernel. The result is placed in `build/kernel`.
+This builds the kernel, downloads macOS from Apple and translates it to x86_64. The kernel is placed in `build/kernel` and the system in `build/system`.
 
-### Libraries
-
-You will need Rust 1.88 or later and LLVM 21 (`clang` and `ld64.lld`). Install xpatch first:
-
-```shell
-make xpatch
-```
-
-Then build a library from your own copy of macOS:
-
-```shell
-make library NAME=/usr/lib/libz.1.dylib
-```
-
-The result is placed in `build/libraries`.
+To build only the kernel, use `make kernel`.
 
 ## License
 
