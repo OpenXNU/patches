@@ -1,0 +1,4002 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:57 +0300
+Subject: [PATCH] Run Metal on Vulkan for macOS
+
+---
+ nix/pkgs/gpu/darling-metal-errors.patch       |  84 ++
+ nix/pkgs/gpu/metal-objc-pd.nix                |  13 +-
+ nix/pkgs/gpu/metal-window.nix                 |  19 +-
+ nix/pkgs/mesa/mesa-venus.nix                  |  20 +
+ src/Tools/air2spv/air.c                       | 158 +++-
+ src/Tools/air2spv/iface.c                     |   5 +-
+ src/Tools/air2spv/spv.c                       |   6 +-
+ src/Tools/airjitd/capture.c                   |   4 +
+ src/Tools/airjitd/exec.c                      |   6 +-
+ src/Tools/airjitd/ir.c                        |   1 +
+ src/Tools/airjitd/llvm/air.c                  |  13 +-
+ src/Tools/airjitd/llvm/backend.c              |   4 +
+ src/Tools/airjitd/stage.h                     |   2 +
+ src/Tools/airjitd/texture.c                   |   2 +-
+ src/Tools/airjitd/vulkan/vk.c                 | 822 ++++++++++++++++--
+ src/Tools/airjitd/vulkan/vk.h                 |   9 +
+ src/Tools/pdmtl/demo/bench.c                  | 224 +++++
+ src/Tools/pdmtl/demo/bench.comp               |  17 +
+ src/Tools/pdmtl/demo/bench.metal              |  21 +
+ src/Tools/pdmtl/indium-pd/command.cpp         |   7 +-
+ src/Tools/pdmtl/indium-pd/device.cpp          |  85 +-
+ .../indium-pd/include/indium/pd-sync.hpp      |  11 +-
+ src/Tools/pdmtl/indium-pd/pd.hpp              |  12 +-
+ src/Tools/pdmtl/objc/MetalExtras.mm           | 149 +++-
+ src/Tools/pdmtl/objc/WindowServer.mm          | 612 +++++++++++++
+ src/Tools/pdmtl/objc/samples/window/main.m    | 191 ++++
+ .../pdmtl/objc/samples/window/window.metal    |  20 +
+ src/Tools/pdmtl/pdmtl.c                       | 177 +++-
+ src/Tools/pdmtl/pdmtl.h                       |   4 +
+ 29 files changed, 2536 insertions(+), 162 deletions(-)
+ create mode 100644 nix/pkgs/gpu/darling-metal-errors.patch
+ create mode 100644 src/Tools/pdmtl/demo/bench.c
+ create mode 100644 src/Tools/pdmtl/demo/bench.comp
+ create mode 100644 src/Tools/pdmtl/demo/bench.metal
+ create mode 100644 src/Tools/pdmtl/objc/WindowServer.mm
+ create mode 100644 src/Tools/pdmtl/objc/samples/window/main.m
+ create mode 100644 src/Tools/pdmtl/objc/samples/window/window.metal
+
+diff --git a/nix/pkgs/gpu/darling-metal-errors.patch b/nix/pkgs/gpu/darling-metal-errors.patch
+new file mode 100644
+index 000000000000..5a0f23d46221
+--- /dev/null
++++ b/nix/pkgs/gpu/darling-metal-errors.patch
+@@ -0,0 +1,84 @@
++--- a/src/Metal/MTLDevice.mm
+++++ b/src/Metal/MTLDevice.mm
++@@ -375,6 +375,7 @@
++                                                           reflection: (MTLAutoreleasedComputePipelineReflection*)reflection
++                                                                error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	auto pso = _device->newComputePipelineState(descriptor.asIndiumDescriptor, static_cast<Indium::PipelineOption>(options), nullptr);
++ 	if (!pso) {
++ 		if (error) {
++@@ -389,6 +390,7 @@
++ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction: (id<MTLFunction>)computeFunction 
++                                                              error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	return [self newComputePipelineStateWithFunction: computeFunction
++ 	                                         options: MTLPipelineOptionNone
++ 	                                      reflection: nil
++@@ -400,6 +402,7 @@
++                                                         reflection: (MTLAutoreleasedComputePipelineReflection*)reflection 
++                                                              error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	auto pso = _device->newComputePipelineState(((MTLFunctionInternal*)computeFunction).function, static_cast<Indium::PipelineOption>(options), nullptr);
++ 	if (!pso) {
++ 		if (error) {
++@@ -414,6 +417,7 @@
++ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
++                                                              error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	auto pso = _device->newRenderPipelineState([descriptor asIndiumDescriptor]);
++ 	if (!pso) {
++ 		if (error) {
++@@ -493,6 +497,7 @@
++                                                             reflection: (id*)reflection
++                                                                  error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	auto function = ((MTLFunctionInternal*)descriptor.tileFunction).function;
++ 	if (!function) {
++ 		if (error) {
++@@ -532,6 +537,7 @@
++ - (id<MTLLibrary>)newDefaultLibraryWithBundle: (NSBundle*)bundle
++                                         error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	NSURL* url = [bundle URLForResource: @"default" withExtension: @"metallib"];
++ 	if (url == nil) {
++ 		if (error) {
++@@ -546,6 +552,7 @@
++ - (id<MTLLibrary>)newLibraryWithURL: (NSURL*)url
++                               error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	NSData* data = [NSData dataWithContentsOfURL: url options: 0 error: error];
++ 	if (data == nil) {
++ 		// error was already written
++@@ -561,6 +568,7 @@
++ - (id<MTLLibrary>)newLibraryWithData: (dispatch_data_t)data
++                                error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	NSData* nsdata = (NSData*)data;
++ 	auto lib = _device->newLibrary(nsdata.bytes, nsdata.length);
++ 	if (!lib) {
++@@ -576,6 +584,7 @@
++                                options: (MTLCompileOptions*)options
++                                  error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	NSData* bytes = sourceKeyBytes(source ?: @"", options);
++ 	NSString* key = sourceKey(bytes);
++ 	NSString* name = [key stringByAppendingPathExtension: @"metallib"];
++--- a/src/Metal/MTLComputePipeline.mm
+++++ b/src/Metal/MTLComputePipeline.mm
++@@ -183,6 +183,7 @@
++ - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions: (NSArray<id<MTLFunction>>*)functions 
++                                                                               error: (NSError**)error
++ {
+++	if (error) *error = nil;
++ 	// TODO
++ 	return nil;
++ }
+diff --git a/nix/pkgs/gpu/metal-objc-pd.nix b/nix/pkgs/gpu/metal-objc-pd.nix
+index 7d29b87b7e5e..cdc1d8ff90ae 100644
+--- a/nix/pkgs/gpu/metal-objc-pd.nix
++++ b/nix/pkgs/gpu/metal-objc-pd.nix
+@@ -74,7 +74,7 @@ let
+   postUnpack = ''
+     cp -r ${darlingMetal} $sourceRoot/darling-metal
+     chmod -R u+w $sourceRoot/darling-metal
+-    (cd $sourceRoot/darling-metal && patch -p1 < ${./darling-metal-pd.patch}) && (cd $sourceRoot/darling-metal && patch -p1 < ${./darling-metal-function-name.patch})
++    (cd $sourceRoot/darling-metal && patch -p1 < ${./darling-metal-pd.patch}) && (cd $sourceRoot/darling-metal && patch -p1 < ${./darling-metal-function-name.patch}) && (cd $sourceRoot/darling-metal && patch -p1 < ${./darling-metal-errors.patch})
+   '';
+ 
+   buildPhase = ''
+@@ -98,7 +98,7 @@ let
+       -I$O/include -I$O/shim -I$D/include -I$D/private-include -I${indium}/include -Iindium-pd/include \
+       -I${vulkanHeaders}/include -I${glfw}/include"
+     OBJCXX="$OBJC -nostdinc++ -I${libcxxDylib}/usr/include/c++/v1 -std=gnu++17"
+-    LINK="-fuse-ld=${nativeLd}/bin/ld -nostdlib -isysroot ${sdk} -mmacosx-version-min=26.5 \
++    LINK="-fuse-ld=${nativeLd}/bin/ld -Wl,-headerpad,0x1000 -nostdlib -isysroot ${sdk} -mmacosx-version-min=26.5 \
+       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+       -Wl,-platform_version,macos,26.5,26.5 \
+       -L${libSystem}/usr/lib -L${libcxxDylib}/usr/lib -L${libcxxabiDylib}/usr/lib -L${llvm}/usr/lib \
+@@ -113,7 +113,8 @@ let
+       objs="$objs $o"
+     done
+     $CXX $OBJCXX -c $O/MetalExtras.mm -o pd_MetalExtras.o &
+-    objs="$objs pd_MetalExtras.o"
++    $CXX $OBJCXX -c $O/WindowServer.mm -o pd_WindowServer.o &
++    objs="$objs pd_MetalExtras.o pd_WindowServer.o"
+     wait
+     for o in $objs; do [ -f $o ] || { echo "compile failed: $o"; exit 1; }; done
+ 
+@@ -165,6 +166,10 @@ let
+     # uploads beyond the map budget
+     $CC $OBJC $APPKIT -c $O/samples/upload/main.m -o metal-upload.o
+     $CC $LINK $APPKITLIBS metal-upload.o MetalKit Metal -lFoundation -lCoreFoundation -lobjc -lSystem -o metal-upload-test
++    # an AppKit window without linking AppKit, runs on a stock macOS userland
++    $CC $OBJC -c $O/samples/window/main.m -o metal-window-test.o
++    $CC $LINK metal-window-test.o Metal -lFoundation -lCoreFoundation -lobjc -lSystem -o metal-window-test
++    ${mslc}/bin/mslc $O/samples/window/window.metal -o window.metallib
+     # the run-time compiler, a case for each kind of source that failed before
+     $CC $OBJC $APPKIT -c $O/samples/mslc/main.m -o metal-mslc.o
+     $CC $LINK $APPKITLIBS metal-mslc.o MetalKit Metal -lFoundation -lCoreFoundation -lobjc -lSystem -o metal-mslc-test
+@@ -544,6 +549,8 @@ MTLTYPES
+     install -Dm755 metal-visibility-test $out/usr/local/bin/metal-visibility-test
+     install -Dm755 metal-depth-test $out/usr/local/bin/metal-depth-test
+     install -Dm755 metal-upload-test $out/usr/local/bin/metal-upload-test
++    install -Dm755 metal-window-test $out/usr/local/bin/metal-window-test
++    install -Dm644 window.metallib $out/usr/local/share/metal-pd/window.metallib
+     install -Dm755 metal-mslc-test $out/usr/local/bin/metal-mslc-test
+     cat > $out/usr/local/bin/metal-objc-triangle <<'EOF'
+     #!/bin/sh
+diff --git a/nix/pkgs/gpu/metal-window.nix b/nix/pkgs/gpu/metal-window.nix
+index a6720f1a4d69..0ba473faaba0 100644
+--- a/nix/pkgs/gpu/metal-window.nix
++++ b/nix/pkgs/gpu/metal-window.nix
+@@ -9,6 +9,9 @@
+ , mesa
+ , makeWrapper
+ , mslc
++, glslang
++, libGL
++, spirv-cross
+ }:
+ 
+ # the pdmtl window demo for Linux: its metallib, built by mslc, run by airjitd's executor (CPU JIT or
+@@ -34,18 +37,18 @@ stdenv.mkDerivation {
+   };
+ 
+   nativeBuildInputs = [ makeWrapper ];
+-  buildInputs = [ llvm spirv-headers vulkan-headers vulkan-loader glfw ];
++  buildInputs = [ llvm spirv-headers vulkan-headers vulkan-loader glfw libGL spirv-cross ];
+ 
+   buildPhase = ''
+     runHook preBuild
+-    CFLAGS="-std=gnu11 -O2 -DAIRJITD_VULKAN ${targetDefs} -Ipdmtl/linux -Iairjitd -Ipdmtl \
+-      -I${lib.getDev llvm}/include -I${vulkan-headers}/include -I${spirv-headers}/include -I${lib.getDev glfw}/include"
++    CFLAGS="-std=gnu11 -O2 -DAIRJITD_VULKAN -DAIRJITD_OPENGL ${targetDefs} -Ipdmtl/linux -Iairjitd -Ipdmtl \
++      -I${lib.getDev llvm}/include -I${vulkan-headers}/include -I${spirv-headers}/include -I${lib.getDev glfw}/include -I${lib.getDev libGL}/include -I${lib.getDev spirv-cross}/include"
+     srcs=""
+     for f in airjitd/*.c airjitd/llvm/*.c; do
+       case $f in airjitd/main.c|airjitd/static_llvm_shim.c|airjitd/dump.c) continue ;; esac
+       srcs="$srcs $f"
+     done
+-    srcs="$srcs airjitd/vulkan/vk.c pdmtl/pdmtl.c pdmtl/argbuf.c pdmtl/pdmtl_window.c pdmtl/linux/darwin.c pdmtl/demo/demo.c"
++    srcs="$srcs airjitd/vulkan/vk.c $(echo airjitd/opengl/*.c) pdmtl/pdmtl.c pdmtl/argbuf.c pdmtl/pdmtl_window.c pdmtl/linux/darwin.c pdmtl/demo/demo.c"
+     for f in spv translate iface air cfg a2s; do
+       srcs="$srcs air2spv/$f.c"
+     done
+@@ -57,8 +60,11 @@ stdenv.mkDerivation {
+       objs="$objs $o"
+     done
+     pcc_wait
+-    $CC -o metal-window $objs -L${lib.getLib llvm}/lib -lLLVM -L${lib.getLib glfw}/lib -lglfw \
++    $CC -o metal-window $objs -L${lib.getLib llvm}/lib -lLLVM -L${lib.getLib glfw}/lib -lglfw -L${lib.getLib libGL}/lib -lEGL -lGL -L${lib.getLib spirv-cross}/lib -lspirv-cross-c-shared \
+       -Wl,-rpath,${vulkan-loader}/lib -lpthread -ldl -lm
++    $CC $CFLAGS -w -o pdmtl-bench pdmtl/demo/bench.c $(echo $objs | tr ' ' '\n' | grep -v 'demo_demo') -L${lib.getLib llvm}/lib -lLLVM -L${lib.getLib glfw}/lib -lglfw -L${lib.getLib libGL}/lib -lEGL -lGL -L${lib.getLib spirv-cross}/lib -lspirv-cross-c-shared \
++      -L${vulkan-loader}/lib -lvulkan -Wl,-rpath,${vulkan-loader}/lib -lpthread -ldl -lm
++    ${glslang}/bin/glslangValidator -V pdmtl/demo/bench.comp -o bench.spv
+     runHook postBuild
+   '';
+ 
+@@ -66,6 +72,9 @@ stdenv.mkDerivation {
+     runHook preInstall
+     install -Dm755 metal-window $out/libexec/metal-window
+     ${mslc}/bin/mslc pdmtl/demo/demo.metal -o demo.metallib
++    ${mslc}/bin/mslc pdmtl/demo/bench.metal -o bench.metallib
++    install -Dm755 pdmtl-bench $out/libexec/pdmtl-bench
++    install -Dm644 -t $out/share/metal-window bench.metallib bench.spv
+     install -Dm644 demo.metallib $out/share/metal-window/demo.metallib
+     install -Dm644 ${mesa}/share/vulkan/icd.d/lvp_icd.${cpu}.json $out/share/metal-window/lvp_icd.json
+     mkdir -p $out/bin
+diff --git a/nix/pkgs/mesa/mesa-venus.nix b/nix/pkgs/mesa/mesa-venus.nix
+index d72770dbfc34..b4fad37fb126 100644
+--- a/nix/pkgs/mesa/mesa-venus.nix
++++ b/nix/pkgs/mesa/mesa-venus.nix
+@@ -136,6 +136,26 @@ stdenv.mkDerivation {
+     open(p, 'w').write(s)
+     PY
+ 
++    # a fence is asked for every 20 us at first, not every 160, the warning and the abort come after as long as before
++    python3 - <<'PY'
++    p = 'src/virtio/vulkan/vn_common.c'
++    s = open(p).read()
++    case = '   case VN_RELAX_REASON_FENCE:\n'
++    assert s.count(case) == 2
++    at = s.rindex(case)
++    s = s[:at] + s[at + len(case):]
++    first = '   case VN_RELAX_REASON_TLS_RING_SEQNO:\n'
++    at = s.rindex(first)
++    s = s[:at] + case + (
++        "      return (struct vn_relax_profile){\n"
++        "         .base_sleep_us = 20,\n"
++        "         .busy_wait_order = 4,\n"
++        "         .warn_order = 11,\n"
++        "         .abort_order = 15,\n"
++        "      };\n") + s[at:]
++    open(p, 'w').write(s)
++    PY
++
+     # the generated entrypoint tables take weak references to every entrypoint, which mach-o can
+     # only leave unresolved through dynamic lookup, installPhase checks nothing else is left
+     substituteInPlace src/vulkan/meson.build \
+diff --git a/src/Tools/air2spv/air.c b/src/Tools/air2spv/air.c
+index dae89b5cd439..8af463acb19d 100644
+--- a/src/Tools/air2spv/air.c
++++ b/src/Tools/air2spv/air.c
+@@ -280,6 +280,20 @@ static uint32_t elem_type(struct a2s *a, struct handle h) {
+   return e == 'u' ? spv_t_uint(&a->s) : e == 's' ? spv_t_int(&a->s) : spv_t_float(&a->s);
+ }
+ 
++// a texture the function constants left out reads as zero, as an unbound one does in Metal
++static int null_texture(struct a2s *a, struct call *c) {
++  LLVMValueRef v = arg_v(c, 0);
++  LLVMTypeRef e = a2s_scalar(texel_type(c));
++
++  while (LLVMIsAConstantExpr(v) && LLVMGetConstOpcode(v) == LLVMAddrSpaceCast)
++    v = LLVMGetOperand(v, 0);
++  if (!LLVMIsAConstantPointerNull(v))
++    return 0;
++  texel_result(a, c, spv_c_null(&a->s, spv_t_vec(&a->s, LLVMGetTypeKind(e) == LLVMIntegerTypeKind ? spv_t_uint(&a->s) : spv_t_float(&a->s), 4)),
++               texel_type(c));
++  return 1;
++}
++
+ // v (n lanes of type et) with one more lane x on the end
+ static uint32_t join_lane(struct a2s *a, uint32_t v, unsigned n, uint32_t et, uint32_t x) {
+   uint32_t parts[4];
+@@ -297,26 +311,36 @@ static uint32_t join_lane(struct a2s *a, uint32_t v, unsigned n, uint32_t et, ui
+ // coordinate, the compare forms the reference value after it (and the slice). A gather has its component, an i32,
+ // after the offset and no lod
+ static int air_sample(struct a2s *a, struct call *c) {
++  if (null_texture(a, c))
++    return 1;
++
+   struct handle tex = a2s_handle(a, arg_v(c, 0)), smp = a2s_handle(a, arg_v(c, 1));
+   int arrayed = strstr(c->op, "_array") != 0, grad = strstr(c->op, "_grad") != 0;
+   int gather = !strncmp(c->op, "gather_", 7), compare = strstr(c->op, "_compare_") != 0;
+   uint32_t ref = 0, comp = 0;
+   uint32_t img, sm, si, w[16], n = 0, mask = 0, v4, ft = spv_t_float(&a->s), coord, gx = 0, gy = 0;
+   int explicit_lod = a->stage != A2S_FRAGMENT, lod_given = 0, prev_i1 = 0;
+-  uint32_t lod = 0, bias = 0, off = 0;
++  uint32_t lod = 0, bias = 0, off = 0, shift = 0;
+   LLVMValueRef ov = 0, lv = 0, lg = 0;
+-  unsigned at = 2, k;
++  unsigned at = 2, k, lanes;
++  int line = strstr(c->op, "texture_1d") != 0;
+ 
+   if (tex.cube_as_array)
+     a2s_fail(a, "cube texture sampled and read by texel");
+   if (strstr(c->op, "depth_") && LLVMGetTypeKind(arg_t(c, at)) == LLVMIntegerTypeKind)
+     at++;
+   k = at + 1;
+-  coord = arg(a, c, at);
++  coord = arg(a, c, at), lanes = a2s_lanes(arg_t(c, at));
++  // a 1D texture is one row of a 2D image: the coordinate goes through its middle
++  if (line) {
++    if (grad)
++      a2s_fail(a, "1D texture sampled with gradients");
++    coord = join_lane(a, coord, 1, ft, spv_c_f32(&a->s, 0.5f)), lanes = 2;
++  }
+   // an array's layer joins the coordinate as a float
+   if (arrayed && c->n > k) {
+     uint32_t layer = a2s_op1(a, SpvOpConvertUToF, ft, arg(a, c, k++));
+-    coord = join_lane(a, coord, a2s_lanes(arg_t(c, at)), ft, layer);
++    coord = join_lane(a, coord, lanes, ft, layer);
+   }
+   if (compare)
+     ref = arg(a, c, k++);
+@@ -329,6 +353,8 @@ static int air_sample(struct a2s *a, struct call *c) {
+ 
+     if (LLVMGetTypeKind(vt) == LLVMVectorTypeKind && isint) {
+       ov = v;
++    } else if (line && isint && !i1 && prev_i1) {
++      ov = v;
+     } else if (gather) {
+       // the first plain integer after the offset
+       if (isint && !i1 && ov && !comp)
+@@ -354,16 +380,23 @@ static int air_sample(struct a2s *a, struct call *c) {
+       bias = a2s_value(a, lv);
+   }
+ 
+-  if (ov && !LLVMIsAConstantAggregateZero(ov)) {
++  if (ov && !LLVMIsNull(ov)) {
+     unsigned k2, nl = a2s_lanes(LLVMTypeOf(ov));
+-    uint32_t it = spv_t_vec(&a->s, spv_t_int(&a->s), nl), parts[3];
++    uint32_t it = spv_t_vec(&a->s, spv_t_int(&a->s), line ? 2 : nl), parts[3];
+ 
+-    if (!LLVMIsAConstant(ov))
+-      a2s_fail(a, "sample with a texel offset that is not a constant");
+-    for (k2 = 0; k2 < nl && k2 < 3; k2++) {
+-      parts[k2] = spv_c_i32(&a->s, (int32_t)LLVMConstIntGetSExtValue(LLVMGetAggregateElement(ov, k2)));
++    // Vulkan samples take constants only: others move the coordinate by the offset over the level's size
++    if (!LLVMIsAConstant(ov)) {
++      if (line || arrayed || tex.cube || tex.three || gather || smp.pixel_const || smp.pixel_spec)
++        a2s_fail(a, "sample with a texel offset that is not a constant");
++      shift = a2s_value(a, ov);
++    }
++    for (k2 = 0; !shift && k2 < nl && k2 < 3; k2++) {
++      parts[k2] = spv_c_i32(&a->s, (int32_t)LLVMConstIntGetSExtValue(line ? ov : LLVMGetAggregateElement(ov, k2)));
+     }
+-    off = spv_c_comp(&a->s, it, parts, nl);
++    if (line)
++      parts[nl++] = spv_c_i32(&a->s, 0);
++    if (!shift)
++      off = spv_c_comp(&a->s, it, parts, nl);
+   }
+ 
+   img = a2s_op1(a, SpvOpLoad, tex.type, tex.var);
+@@ -372,11 +405,19 @@ static int air_sample(struct a2s *a, struct call *c) {
+   w[n++] = 0;
+   w[n++] = coord;
+ 
++  if (shift) {
++    uint32_t it = spv_t_int(&a->s), iv = spv_t_vec(&a->s, it, 2), fv = spv_t_vec(&a->s, ft, 2), sz;
++    uint32_t level = lod_given ? a2s_op1(a, SpvOpConvertFToS, it, lod) : spv_c_i32(&a->s, 0);
++
++    spv_cap(&a->s, SpvCapabilityImageQuery);
++    sz = a2s_op1(a, SpvOpConvertSToF, fv, a2s_op2(a, SpvOpImageQuerySizeLod, iv, img, level));
++    shift = a2s_op1(a, SpvOpConvertSToF, fv, a2s_op1(a, SpvOpBitcast, iv, shift));
++    w[1] = a2s_op2(a, SpvOpFAdd, fv, w[1], a2s_op2(a, SpvOpFDiv, fv, shift, sz));
++  }
++
+   // texel coordinates over the level 0 size give what a normalized sampler takes
+   if ((smp.pixel_const || smp.pixel_spec) && !arrayed && !tex.cube && !tex.three) {
+-    LLVMTypeRef ct = arg_t(c, at);
+-    unsigned nl = a2s_lanes(ct);
+-    uint32_t iv = spv_t_vec(&a->s, spv_t_int(&a->s), nl), fv = a2s_type(a, ct), sz, div;
++    uint32_t iv = spv_t_vec(&a->s, spv_t_int(&a->s), lanes), fv = spv_t_vec(&a->s, ft, lanes), sz, div;
+ 
+     spv_cap(&a->s, SpvCapabilityImageQuery);
+     sz = a2s_op1(a, SpvOpConvertSToF, fv, a2s_op2(a, SpvOpImageQuerySizeLod, iv, img, spv_c_i32(&a->s, 0)));
+@@ -444,19 +485,20 @@ static uint32_t texel_coord(struct a2s *a, struct call *c, struct handle h, cons
+   unsigned at = c->n > 2 && LLVMGetTypeKind(arg_t(c, 1)) == LLVMPointerTypeKind ? 2 : 1;
+   uint32_t coord = coords(a, arg_v(c, at)), ut = spv_t_uint(&a->s), layer;
+   int cube = !strncmp(ty, "cube", 4), arrayed = strstr(ty, "_array") != 0;
++  unsigned lanes = a2s_lanes(arg_t(c, at));
+ 
+   *next = at + 1;
+   // a texel buffer takes the index itself, a 1D texture is bound as one row of a 2D image
+   if (h.res >= 0 && a->r->res[h.res].texel)
+     return coord;
+-  if (!cube && !arrayed && a2s_lanes(arg_t(c, at)) == 1)
+-    return join_lane(a, coord, 1, ut, spv_c_u32(&a->s, 0));
++  if (!cube && lanes == 1)
++    coord = join_lane(a, coord, 1, ut, spv_c_u32(&a->s, 0)), lanes = 2;
+   if (!(cube || arrayed) || c->n <= *next)
+     return coord;
+   layer = arg(a, c, (*next)++);
+   if (cube && arrayed && *next < c->n)
+     layer = a2s_op2(a, SpvOpIAdd, ut, layer, a2s_op2(a, SpvOpIMul, ut, arg(a, c, (*next)++), spv_c_u32(&a->s, 6)));
+-  return join_lane(a, coord, a2s_lanes(arg_t(c, at)), ut, layer);
++  return join_lane(a, coord, lanes, ut, layer);
+ }
+ 
+ // a storage texture's texel with red and blue swapped when spec constant 64 + metal says its BGRA bytes
+@@ -481,6 +523,9 @@ static uint32_t bgra_swap(struct a2s *a, struct handle h, uint32_t v4, uint32_t
+ 
+ // air.read_texture_<type>[.i16][.u].<ty>(tex, coord[, slice or face], lod, ...)
+ static int air_read_tex(struct a2s *a, struct call *c) {
++  if (null_texture(a, c))
++    return 1;
++
+   struct handle tex = a2s_handle(a, arg_v(c, 0));
+   int storage = tex.res >= 0 && a->r->res[tex.res].storage;
+   uint32_t img = a2s_op1(a, SpvOpLoad, tex.type, tex.var), w[6], n = 0, v4;
+@@ -489,6 +534,17 @@ static int air_read_tex(struct a2s *a, struct call *c) {
+ 
+   w[n++] = img;
+   w[n++] = texel_coord(a, c, tex, c->op + (c->op[5] == 'd' ? 11 : 13), &next);
++  // MSL 4 reads carry a texel offset before the lod
++  if (c->n > next && LLVMGetTypeKind(arg_t(c, next)) == LLVMVectorTypeKind) {
++    LLVMValueRef ov = arg_v(c, next++);
++    unsigned nl = a2s_lanes(LLVMTypeOf(ov));
++
++    if (!LLVMIsNull(ov)) {
++      if (tex.arrayed || tex.cube)
++        a2s_fail(a, "array texture read with a texel offset");
++      w[1] = a2s_op2(a, SpvOpIAdd, spv_t_vec(&a->s, spv_t_uint(&a->s), nl), w[1], a2s_value(a, ov));
++    }
++  }
+   // texel buffers have no levels
+   if (!storage && !(tex.res >= 0 && a->r->res[tex.res].texel)) {
+     w[n++] = SpvImageOperandsLodMask;
+@@ -946,7 +1002,7 @@ static uint32_t lanes(struct a2s *a, struct call *c, unsigned op, unsigned width
+   uint32_t ut = spv_t_uint(&a->s), bt = spv_t_bool(&a->s), u4 = spv_t_vec(&a->s, ut, 4), me, base, w[3], r;
+   uint32_t pt = spv_t_ptr(&a->s, SpvStorageClassWorkgroup, u4);
+ 
+-  if (!a->wg_size || a->stage == A2S_TILE)
++  if (!a->wg_size)
+     a2s_fail(a, "lane operation %s outside a compute kernel", c->op);
+   a2s_logical_group(a);
+   me = a->lindex;
+@@ -1024,7 +1080,73 @@ static const struct {
+   { "simd_prefix_inclusive_product.", L_INPROD, 0 }, { "simd_all", L_ALL, 0 }, { "simd_any", L_ANY, 0 },
+ };
+ 
++static uint32_t simd_shuffle_and_fill(struct a2s *a, struct call *c, int is_up) {
++  LLVMTypeRef vt = arg_t(c, 0);
++  unsigned nl = a2s_lanes(vt);
++  uint32_t ty = a2s_type(a, vt), ut = spv_t_uint(&a->s), bt = spv_t_bool(&a->s), u4 = spv_t_vec(&a->s, ut, 4);
++  uint32_t pt = spv_t_ptr(&a->s, SpvStorageClassWorkgroup, u4);
++  uint32_t me, base, lane, delta, modulo, seg_off, seg_start, use_data, data_lane, fill_lane, data_idx, fill_idx;
++  uint32_t w[2], v_data, v_fill, cond;
++
++  if (!a->wg_size)
++    a2s_fail(a, "lane operation %s outside a compute kernel", c->op);
++  a2s_logical_group(a);
++  me = a->lindex;
++  base = a2s_op2(a, SpvOpBitwiseAnd, ut, me, spv_c_u32(&a->s, ~31u));
++  lane = a2s_op2(a, SpvOpBitwiseAnd, ut, me, spv_c_u32(&a->s, 31u));
++  delta = arg(a, c, 2);
++  modulo = c->n > 3 ? arg(a, c, 3) : spv_c_u32(&a->s, 32);
++  seg_off = a2s_op2(a, SpvOpUMod, ut, lane, modulo);
++  seg_start = a2s_op2(a, SpvOpISub, ut, lane, seg_off);
++
++  if (!is_up) {
++    uint32_t t = a2s_op2(a, SpvOpIAdd, ut, seg_off, delta);
++    use_data = a2s_op2(a, SpvOpULessThan, bt, t, modulo);
++    data_lane = a2s_op(a, SpvOpSelect, ut, (uint32_t[]){ use_data, t, seg_off }, 3);
++    fill_lane = a2s_op(a, SpvOpSelect, ut,
++                       (uint32_t[]){ use_data, seg_off, a2s_op2(a, SpvOpUMod, ut, a2s_op2(a, SpvOpISub, ut, t, modulo), modulo) }, 3);
++  } else {
++    use_data = a2s_op2(a, SpvOpUGreaterThanEqual, bt, seg_off, delta);
++    data_lane = a2s_op(a, SpvOpSelect, ut, (uint32_t[]){ use_data, a2s_op2(a, SpvOpISub, ut, seg_off, delta), seg_off }, 3);
++    fill_lane = a2s_op(
++        a, SpvOpSelect, ut,
++        (uint32_t[]){ use_data, seg_off,
++                      a2s_op2(a, SpvOpUMod, ut, a2s_op2(a, SpvOpISub, ut, a2s_op2(a, SpvOpIAdd, ut, seg_off, modulo), delta), modulo) },
++        3);
++  }
++  data_idx = a2s_op2(a, SpvOpIAdd, ut, base, a2s_op2(a, SpvOpIAdd, ut, seg_start, data_lane));
++  fill_idx = a2s_op2(a, SpvOpIAdd, ut, base, a2s_op2(a, SpvOpIAdd, ut, seg_start, fill_lane));
++
++  w[0] = a2s_op2(a, SpvOpAccessChain, pt, lane_mem(a), me), w[1] = lane_pack(a, vt, arg(a, c, 0));
++  a2s_stmt(a, SpvOpStore, w, 2);
++  lane_barrier(a);
++  v_data = lane_load(a, vt, data_idx);
++  lane_barrier(a);
++
++  w[0] = a2s_op2(a, SpvOpAccessChain, pt, lane_mem(a), me), w[1] = lane_pack(a, vt, arg(a, c, 1));
++  a2s_stmt(a, SpvOpStore, w, 2);
++  lane_barrier(a);
++  v_fill = lane_load(a, vt, fill_idx);
++  lane_barrier(a);
++
++  cond = nl == 1 ? use_data : a2s_op(a, SpvOpCompositeConstruct, spv_t_vec(&a->s, bt, nl),
++                                     (uint32_t[]){ use_data, use_data, use_data, use_data }, nl);
++  return a2s_op(a, SpvOpSelect, ty, (uint32_t[]){ cond, v_data, v_fill }, 3);
++}
++
+ static int air_simd(struct a2s *a, struct call *c) {
++  if (!strncmp(c->op, "get_simdgroup_size", 18)) {
++    a2s_set(a, c->in, spv_c_u32(&a->s, 32));
++    return 1;
++  }
++  if (!strncmp(c->op, "simd_shuffle_and_fill_down.", 27)) {
++    a2s_set(a, c->in, simd_shuffle_and_fill(a, c, 0));
++    return 1;
++  }
++  if (!strncmp(c->op, "simd_shuffle_and_fill_up.", 25)) {
++    a2s_set(a, c->in, simd_shuffle_and_fill(a, c, 1));
++    return 1;
++  }
+   for (unsigned i = 0; i < A2S_ARRAY_LEN(simd_ops); i++) {
+     uint32_t larg;
+     if (strncmp(c->op, simd_ops[i].name, strlen(simd_ops[i].name)))
+diff --git a/src/Tools/air2spv/iface.c b/src/Tools/air2spv/iface.c
+index e30d968937cc..5cd826672880 100644
+--- a/src/Tools/air2spv/iface.c
++++ b/src/Tools/air2spv/iface.c
+@@ -718,7 +718,8 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
+     // the imageblock parameter itself carries nothing: imageblock_data and the implicit loads use the tile.
+     // An explicit one's size came from air.imageblock_data_size
+   } else if (!strncmp(kind, "air.thread", 10) || !strncmp(kind, "air.threadgroup", 15) ||
+-             !strncmp(kind, "air.simd", 8) || !strcmp(kind, "air.threads_per_simdgroup")) {
++             !strncmp(kind, "air.simd", 8) || !strncmp(kind, "air.quad", 8) ||
++             !strcmp(kind, "air.threads_per_simdgroup")) {
+     kernel_builtin(a, p, kind);
+   } else if (LLVMGetFirstUse(p)) {
+     a2s_fail(a, "parameter kind %s", kind);
+@@ -757,6 +758,8 @@ static void output_var(struct a2s *a, LLVMTypeRef t, int member, LLVMValueRef md
+ 
+     if (!strcmp(s, "air.position")) {
+       bi = SpvBuiltInPosition;
++    } else if (!strcmp(s, "air.disabled")) {
++      skip = 1;
+     } else if (!strcmp(s, "air.point_size")) {
+       bi = SpvBuiltInPointSize;
+     } else if (!strcmp(s, "air.depth")) {
+diff --git a/src/Tools/air2spv/spv.c b/src/Tools/air2spv/spv.c
+index a892fa926eba..b61881144729 100644
+--- a/src/Tools/air2spv/spv.c
++++ b/src/Tools/air2spv/spv.c
+@@ -192,10 +192,12 @@ uint32_t spv_intern(struct spv *s, unsigned op, const uint32_t *ops, unsigned n,
+   // types put the result first, constants after the result type
+   if (has_type) {
+     w[0] = ops[0], w[1] = id;
+-    memcpy(w + 2, ops + 1, (n - 1) * 4);
++    if (n > 1)
++      memcpy(w + 2, ops + 1, (n - 1) * 4);
+   } else {
+     w[0] = id;
+-    memcpy(w + 1, ops, n * 4);
++    if (n > 0)
++      memcpy(w + 1, ops, n * 4);
+   }
+ 
+   spv_emit(&s->globals, op, w, n + 1);
+diff --git a/src/Tools/airjitd/capture.c b/src/Tools/airjitd/capture.c
+index 745e4fc9ba6e..4830736e282b 100644
+--- a/src/Tools/airjitd/capture.c
++++ b/src/Tools/airjitd/capture.c
+@@ -2,6 +2,10 @@
+ // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+ // PD_METAL_CAPTURE=DIR: once DIR/go exists, the first job of each pair of stages goes to DIR/job-N.bin. Removing
+ // DIR/go stops it, making it again starts over
++#ifdef __linux__
++#include <sys/auxv.h>
++#define issetugid() ((int)getauxval(AT_SECURE))
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+diff --git a/src/Tools/airjitd/exec.c b/src/Tools/airjitd/exec.c
+index 39c2030502ba..a80f2427155e 100644
+--- a/src/Tools/airjitd/exec.c
++++ b/src/Tools/airjitd/exec.c
+@@ -47,11 +47,13 @@ uint32_t pd_tex_span(const struct PDDrawTex *t, const struct PDTexLayout *l) {
+     return end;
+   if (l->type != 7)
+     return l->sliceBytes * (l->slices ? l->slices : 1) > end ? l->sliceBytes * (l->slices ? l->slices : 1) : end;
++  uint32_t d0 = l->slices ? l->slices : 1;
++  end = (l->sliceBytes ? l->sliceBytes : t->bpr * t->h) * d0;
+   for (k = 1; k < l->levels && k < PD_TEX_LEVELS; k++) {
+-    uint32_t h = t->h >> k ? t->h >> k : 1, d = l->slices >> k ? l->slices >> k : 1, e = l->level[k].off + l->level[k].bpr * h * d;
++    uint32_t h = t->h >> k ? t->h >> k : 1, d = d0 >> k ? d0 >> k : 1, e = l->level[k].off + l->level[k].bpr * h * d;
+     end = e > end ? e : end;
+   }
+-  return end * (l->slices ? l->slices : 1);
++  return end;
+ }
+ 
+ #ifdef AIRJITD_VULKAN
+diff --git a/src/Tools/airjitd/ir.c b/src/Tools/airjitd/ir.c
+index 229168e8d71b..f2b0447f7921 100644
+--- a/src/Tools/airjitd/ir.c
++++ b/src/Tools/airjitd/ir.c
+@@ -77,6 +77,7 @@ static const struct {
+   { "quad_shuffle", 1, IR_QUAD },
+   { "quad_broadcast", 0, IR_QUAD },
+   { "simd_", 1, IR_SIMD },
++  { "get_simdgroup_size", 0, IR_SIMD },
+   { "atomic", 0, IR_ATOMIC },
+   { "imageblock_data", 0, IR_IB_DATA },
+   { "write_imageblock_slice_to_texture_2d", 1, IR_IB_WRITE },
+diff --git a/src/Tools/airjitd/llvm/air.c b/src/Tools/airjitd/llvm/air.c
+index ff3de66c4287..2e1128929148 100644
+--- a/src/Tools/airjitd/llvm/air.c
++++ b/src/Tools/airjitd/llvm/air.c
+@@ -868,9 +868,12 @@ static int air_texture_rw(struct air_fn *a) {
+ 
+   if (a->np < 2)
+     return AIR_SKIP;
++  // MSL 4 reads pass a read sampler after the texture
++  if (a->np > 2 && LLVMGetTypeKind(LLVMTypeOf(LLVMGetParam(a->fn, 1))) == LLVMPointerTypeKind)
++    k = 3;
+ 
+   air_begin(a);
+-  coord = air_param(a, 1);
++  coord = air_param(a, k - 1);
+   args[0] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 0), ptr, "");
+   args[1] = LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 0), i32, "");
+   args[2] = LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 1), i32, "");
+@@ -881,6 +884,14 @@ static int air_texture_rw(struct air_fn *a) {
+     args[3] = LLVMBuildAdd(a->b, LLVMBuildMul(a->b, air_as_i32(a, air_param(a, k++)), air_int(a, 6), ""), args[3], "");
+   if (write && k < a->np)
+     col = air_param(a, k++);
++  // and a texel offset before the lod
++  if (!write && k < a->np && is_vector(LLVMTypeOf(air_param(a, k))) && is_int_type(LLVMTypeOf(air_param(a, k)))) {
++    LLVMValueRef off = air_param(a, k++);
++
++    for (c = 0; c < lane_count(LLVMTypeOf(off)) && c < 3; c++) {
++      args[c + 1] = LLVMBuildAdd(a->b, args[c + 1], air_as_i32(a, air_lane(a, off, c)), "");
++    }
++  }
+   args[4] = k < a->np && is_int_type(LLVMTypeOf(air_param(a, k))) && !is_vector(LLVMTypeOf(air_param(a, k)))
+               ? air_as_i32(a, air_param(a, k))
+               : air_int(a, 0);
+diff --git a/src/Tools/airjitd/llvm/backend.c b/src/Tools/airjitd/llvm/backend.c
+index 671069f15a24..9667b19246c5 100644
+--- a/src/Tools/airjitd/llvm/backend.c
++++ b/src/Tools/airjitd/llvm/backend.c
+@@ -403,6 +403,10 @@ static void mark_targets(struct StageInfo *si, LLVMValueRef outputs) {
+         si->elemRT[o] = PD_RT_DEPTH, si->writesDepth = 1;
+         break;
+       }
++      if (sv && !strcmp(sv, "air.disabled")) {
++        si->elemRT[o] = PD_RT_NONE;
++        break;
++      }
+       if (j + 1 < nf && sv && !strcmp(sv, "air.render_target") && md_uint(f[j + 1], &v)) {
+         si->elemRT[o] = v;
+         break;
+diff --git a/src/Tools/airjitd/stage.h b/src/Tools/airjitd/stage.h
+index b2ab65a94d21..aeb25af2682f 100644
+--- a/src/Tools/airjitd/stage.h
++++ b/src/Tools/airjitd/stage.h
+@@ -15,6 +15,8 @@
+ #define PD_OUT_BYTES (PD_MAX_RESULTS * 16)
+ // elemRT of a fragment's depth output
+ #define PD_RT_DEPTH 0xfe
++// a result a function constant turned off
++#define PD_RT_NONE 0xfd
+ 
+ // what a shader parameter is bound to, from its air.* argument descriptor
+ enum {
+diff --git a/src/Tools/airjitd/texture.c b/src/Tools/airjitd/texture.c
+index 5d84c52f0284..b54e3c84ac06 100644
+--- a/src/Tools/airjitd/texture.c
++++ b/src/Tools/airjitd/texture.c
+@@ -852,7 +852,7 @@ static const uint8_t *tex_at(const struct PDTex *t, unsigned k, unsigned s, uint
+   *bpr = k ? t->level[k].bpr : t->bpr;
+   p = t->data + (k ? t->level[k].off : 0);
+   if (t->type == PD_TEXTYPE_3D)
+-    return s < lvl_dim(t->depth, k) ? p + (uint64_t)s * *bpr * *h : 0;
++    return s < lvl_dim(t->depth, k) ? p + (uint64_t)s * (!k && t->sliceBytes ? t->sliceBytes : (uint64_t)*bpr * *h) : 0;
+   return s < (t->slices ? t->slices : 1) ? p + (uint64_t)s * t->sliceBytes : 0;
+ }
+ 
+diff --git a/src/Tools/airjitd/vulkan/vk.c b/src/Tools/airjitd/vulkan/vk.c
+index 9e55c4d6bf61..fd075db2a557 100644
+--- a/src/Tools/airjitd/vulkan/vk.c
++++ b/src/Tools/airjitd/vulkan/vk.c
+@@ -59,10 +59,13 @@ void logv2(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+   X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFormatProperties)            \
+   X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
+ 
++// memory shared with other processes, missing on some drivers
++#define VK_SHARE(X) X(vkGetMemoryFdKHR) X(vkGetMemoryFdPropertiesKHR)
++
+ #define VK_DEVICE(X)                                                                                                   \
+   X(vkGetDeviceQueue) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer)                       \
+   X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkFreeCommandBuffers) X(vkCmdPipelineBarrier)        \
+-  X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkCreatePipelineCache)                   \
++  X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkCreatePipelineCache)                   \
+   X(vkCmdCopyBuffer) X(vkCmdClearDepthStencilImage) X(vkCmdClearColorImage)           \
+   X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory)            \
+   X(vkCreateBufferView) X(vkDestroyBufferView)                                                                         \
+@@ -80,6 +83,7 @@ void logv2(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ VK_GLOBAL(VK_DECL)
+ VK_INSTANCE(VK_DECL)
+ VK_DEVICE(VK_DECL)
++VK_SHARE(VK_DECL)
+ static PFN_vkGetInstanceProcAddr gipa;
+ static PFN_vkCmdSetViewport cmd_set_viewport;
+ static PFN_vkCmdSetScissor cmd_set_scissor;
+@@ -131,10 +135,14 @@ static VkFence batch_fence;
+ static VkFence submit_fence;
+ static int batch_inflight;
+ static unsigned batch_jobs;
++// a batch goes out after 32 jobs when the GPU is idle. While it still runs the one before, a submit would only wait
++#define BATCH_JOBS 512
+ static VkPipelineCache pcache;
+ // binding state carries across render passes in one command buffer, so draw jobs reuse it until a fresh
+ // command buffer or an evicted resident buffer invalidates it
+-static VkPipeline bound_graphics_pipeline;
++static VkPipeline bound_graphics_pipeline, bound_comp_pipeline;
++static VkPipelineLayout bound_comp_layout;
++static VkDescriptorSet bound_comp_set;
+ static VkBuffer bound_vertex[PD_DRAW_BUFS], bound_index;
+ static VkDeviceSize bound_vertex_offset[PD_DRAW_BUFS], bound_index_offset;
+ static VkIndexType bound_index_type;
+@@ -149,6 +157,9 @@ static int draw_binding_cache_valid;
+ static void draw_binding_cache_reset(void) {
+   draw_binding_cache_valid = 0;
+   bound_graphics_pipeline = VK_NULL_HANDLE;
++  bound_comp_pipeline = VK_NULL_HANDLE;
++  bound_comp_layout = VK_NULL_HANDLE;
++  bound_comp_set = VK_NULL_HANDLE;
+   memset(bound_vertex, 0, sizeof(bound_vertex));
+   memset(bound_vertex_offset, 0, sizeof(bound_vertex_offset));
+   bound_index = VK_NULL_HANDLE;
+@@ -968,8 +979,13 @@ static int vk_init(void) {
+   VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+   VkPhysicalDeviceSubgroupProperties sg = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+   VkPhysicalDeviceLineRasterizationFeaturesKHR lr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR };
+-  const char *dev_ext[17], *inst_ext[16];
++  const char *dev_ext[20], *inst_ext[16];
+   unsigned ndev_ext = 0;
++  VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cc = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT };
++  int cc_ext = 0;
++  static const char *const share_ext[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
++                                            "VK_EXT_image_drm_format_modifier" };
++  uint32_t have_dev = 0, have_share = 0;
+   VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+   VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+   VkQueueFamilyProperties qf[16];
+@@ -1025,6 +1041,16 @@ static int vk_init(void) {
+       for (uint32_t i = 0; i < ne; i++) {
+         if (!strcmp(ext[i].extensionName, VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME))
+           lim.bresenham = 1;
++        if (!strcmp(ext[i].extensionName, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME))
++          cc_ext = 1;
++        for (unsigned k = 0; k < 3; k++) {
++          if (!strcmp(ext[i].extensionName, share_ext[k]))
++            have_share |= 1u << k;
++        }
++        for (unsigned k = 0; k < nwant_dev && k < 32; k++) {
++          if (!strcmp(ext[i].extensionName, want_dev[k]))
++            have_dev |= 1u << k;
++        }
+       }
+     }
+   }
+@@ -1035,6 +1061,9 @@ static int vk_init(void) {
+   gpu_remote = strstr(p2.properties.deviceName, "Venus") != 0 || strstr(p2.properties.deviceName, "Virtio") != 0;
+   f2.pNext = &f11, f11.pNext = &f12, f12.pNext = &f13;
+   f13.pNext = lim.bresenham ? &lr : 0;
++  cc_ext = cc_ext && p2.properties.apiVersion < VK_API_VERSION_1_3;
++  if (cc_ext)
++    cc.pNext = f13.pNext, f13.pNext = &cc;
+   vkGetPhysicalDeviceFeatures2(phys, &f2);
+   lim.bresenham = lim.bresenham && lr.bresenhamLines;
+   lim.cube_array = f2.features.imageCubeArray, lim.depth_clamp = f2.features.depthClamp;
+@@ -1049,7 +1078,9 @@ static int vk_init(void) {
+                      (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && sg.subgroupSize >= 4;
+   lim.dyn_image_index = f2.features.shaderStorageImageArrayDynamicIndexing;
+   lim.demote = p2.properties.apiVersion >= VK_API_VERSION_1_3 && f13.shaderDemoteToHelperInvocation;
+-  lim.cache_control = p2.properties.apiVersion >= VK_API_VERSION_1_3 && f13.pipelineCreationCacheControl;
++  // Venus reports a rejected pipeline only when asked to, and loses the device on its first use otherwise
++  cc_ext = cc_ext && cc.pipelineCreationCacheControl;
++  lim.cache_control = cc_ext || (p2.properties.apiVersion >= VK_API_VERSION_1_3 && f13.pipelineCreationCacheControl);
+   if (prof && !strcmp(prof, "pvr")) {
+     // mesa 26 pvr: 128 invocations, subgroup size 1, no dynamic indexing of image arrays
+     lim.max_invocations = lim.max_invocations < 128 ? lim.max_invocations : 128;
+@@ -1091,6 +1122,8 @@ static int vk_init(void) {
+     f11 = (VkPhysicalDeviceVulkan11Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+     f11.shaderDrawParameters = lim.draw_params;
+     f11.pNext = p2.properties.apiVersion >= VK_API_VERSION_1_3 ? (void *)&f13 : lim.bresenham ? (void *)&lr : 0;
++    if (cc_ext)
++      cc.pipelineCreationCacheControl = 1, cc.pNext = f11.pNext, f11.pNext = &cc;
+     f2.pNext = &f11;
+   }
+ 
+@@ -1098,16 +1131,29 @@ static int vk_init(void) {
+   dci.pNext = &f2, dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci;
+   if (lim.bresenham)
+     dev_ext[ndev_ext++] = VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME;
+-  for (unsigned i = 0; i < nwant_dev && ndev_ext < 17; i++) {
+-    dev_ext[ndev_ext++] = want_dev[i];
++  if (cc_ext)
++    dev_ext[ndev_ext++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
++  // as with the instance's: a driver without a window system cannot present, but draws
++  for (unsigned i = 0; i < nwant_dev && i < 32 && ndev_ext < 17; i++) {
++    if (have_dev & 1u << i)
++      dev_ext[ndev_ext++] = want_dev[i];
++    else
++      logmsg("AIRJITD: device extension %s unavailable, skipped", want_dev[i]);
++  }
++  for (unsigned k = 0; have_share == 7 && k < 3; k++) {
++    dev_ext[ndev_ext++] = share_ext[k];
+   }
+   dci.enabledExtensionCount = ndev_ext, dci.ppEnabledExtensionNames = dev_ext;
+-  if (vkCreateDevice(phys, &dci, 0, &dev) != VK_SUCCESS) {
+-    snprintf(reason, sizeof(reason), "device creation failed");
++  VkResult made = vkCreateDevice(phys, &dci, 0, &dev);
++  if (made != VK_SUCCESS) {
++    snprintf(reason, sizeof(reason), "device creation failed (VkResult %d)", (int)made);
+     return -1;
+   }
+ #define VK_LOAD_DEVICE(f) f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
+   VK_DEVICE(VK_LOAD_DEVICE)
++  if (have_share == 7) {
++    VK_SHARE(VK_LOAD_DEVICE)
++  }
+   cmd_set_viewport = (PFN_vkCmdSetViewport)vkGetDeviceProcAddr(dev, "vkCmdSetViewport");
+   cmd_set_scissor = (PFN_vkCmdSetScissor)vkGetDeviceProcAddr(dev, "vkCmdSetScissor");
+   time_device_calls();
+@@ -1942,15 +1988,17 @@ static unsigned tex_regions(const struct PDDrawTex *t, const struct PDTexLayout
+       uint32_t bpr = k ? l->level[k].bpr : t->bpr, w = mip_dim(t->w, k), h = mip_dim(t->h, k);
+       uint32_t d = three ? mip_dim(l->slices ? l->slices : 1, k) : 1;
+       uint64_t off = (uint64_t)s * (l ? l->sliceBytes : 0) + (k ? l->level[k].off : 0);
+-      uint64_t end = off + (uint64_t)bpr * fmt_rows(f, h) * d;
++      uint64_t slice = (three && !k && l && l->sliceBytes) ? l->sliceBytes : (uint64_t)bpr * fmt_rows(f, h);
++      uint64_t end = off + slice * d;
+ 
+       if (n == max)
+         decline("texture with too many levels and slices");
+-      if (bpr < fmt_row_bytes(f, w) || bpr % bpp || off % 4)
++      if (bpr < fmt_row_bytes(f, w) || bpr % bpp || off % 4 ||
++          (three && !k && l && l->sliceBytes && (slice < (uint64_t)bpr * fmt_rows(f, h) || slice % bpr)))
+         decline("texture level %u pitch %u", k, bpr);
+       memset(&cp[n], 0, sizeof(cp[n]));
+-      // a compressed level's row length and height are in texels, whole blocks of them
+-      cp[n].bufferOffset = off, cp[n].bufferRowLength = bpr / bpp * block, cp[n].bufferImageHeight = fmt_rows(f, h) * block;
++      cp[n].bufferOffset = off, cp[n].bufferRowLength = bpr / bpp * block;
++      cp[n].bufferImageHeight = (three && !k && l && l->sliceBytes) ? (uint32_t)(slice / bpr) * block : fmt_rows(f, h) * block;
+       cp[n].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, cp[n].imageSubresource.mipLevel = k;
+       cp[n].imageSubresource.baseArrayLayer = s, cp[n].imageSubresource.layerCount = 1;
+       cp[n].imageExtent.width = w, cp[n].imageExtent.height = h, cp[n].imageExtent.depth = d;
+@@ -2424,6 +2472,9 @@ struct resident {
+   uint32_t off, size;
+   uint64_t key, hash, used;
+   int kind, live, stale, gpu_newer, watched;
++  // memory other processes write too (pd_vk_share): always newer than the bridge and never evicted
++  int shared;
++  struct img *alias;
+   unsigned newer_pos;
+   VkBuffer b;
+   VkDeviceMemory mem;
+@@ -2441,7 +2492,94 @@ struct resident {
+   int managed;
+   uint8_t *mdirty;
+   uint32_t mdirty_count;
++  // persistently mapped DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED backing for shared buffers
++  void *host_map;
++  VkDeviceSize host_map_size;
++  // demand-faulted readback state: PROT_NONE on [def_lo, def_hi) until CPU touches a chunk
++  int deferred;
++  int def_slot;
++  uintptr_t def_lo, def_hi;
++  uint32_t def_nchunks;
++  _Atomic uint8_t *def_state;
++  _Atomic uint32_t def_faults;
++};
++
++#define DEFERRED_CHUNK (64u << 10)
++#define DEFERRED_SLOTS 64
++#define RES_HOST_MAP_MIN RES_CHUNKED
++#define RES_HOST_MAP_BUDGET (32u << 20)
++#define RES_HOST_MAP_MAX (16u << 20)
++static VkDeviceSize res_host_mapped_bytes;
++static int deferred_handler_ready;
++
++struct deferred_slot {
++  _Atomic int active;
++  uintptr_t lo, hi;
++  uintptr_t r_base;
++  uint8_t *host_map;
++  _Atomic uint8_t *state;
++  _Atomic uint32_t *faults;
++  uint32_t nchunks;
+ };
++static struct deferred_slot deferred_slots[DEFERRED_SLOTS];
++
++void pd_vk_deferred_set_ready(int on) {
++  const char *e = getenv("AIRJITD_DEFERRED_READBACK");
++  deferred_handler_ready = on && (!e || *e != '0');
++}
++
++static size_t deferred_page_size(void) {
++  static size_t ps;
++  if (!ps) {
++    long v = sysconf(_SC_PAGESIZE);
++    ps = v > 0 ? (size_t)v : 4096u;
++  }
++  return ps;
++}
++
++static void deferred_materialize_chunk(const struct deferred_slot *s, uint32_t ci) {
++  uint8_t exp = 0;
++  if (atomic_compare_exchange_strong_explicit(&s->state[ci], &exp, 1, memory_order_acq_rel, memory_order_acquire)) {
++    uintptr_t c_lo = s->lo + (uintptr_t)ci * DEFERRED_CHUNK;
++    uintptr_t c_hi = c_lo + DEFERRED_CHUNK;
++    if (c_hi > s->hi)
++      c_hi = s->hi;
++    size_t c_len = (size_t)(c_hi - c_lo);
++    mprotect((void *)c_lo, c_len, PROT_READ | PROT_WRITE);
++    memcpy((void *)c_lo, s->host_map + (c_lo - s->r_base), c_len);
++    atomic_fetch_add_explicit(s->faults, 1, memory_order_relaxed);
++    atomic_store_explicit(&s->state[ci], 2, memory_order_release);
++  } else {
++    while (atomic_load_explicit(&s->state[ci], memory_order_acquire) == 1)
++      ;
++  }
++}
++
++int pd_vk_deferred_fault(void *address) {
++  uintptr_t p = (uintptr_t)address;
++  for (int i = 0; i < DEFERRED_SLOTS; i++) {
++    struct deferred_slot *s = &deferred_slots[i];
++    if (!atomic_load_explicit(&s->active, memory_order_acquire))
++      continue;
++    if (p < s->lo || p >= s->hi)
++      continue;
++    uint32_t ci = (uint32_t)((p - s->lo) / DEFERRED_CHUNK);
++    if (ci >= s->nchunks)
++      return 0;
++    uint32_t prev_faults = atomic_load_explicit(s->faults, memory_order_relaxed);
++    uint32_t batch = prev_faults >= 2 ? 8 : 1;
++    uint32_t end = ci + batch < s->nchunks ? ci + batch : s->nchunks;
++    for (uint32_t k = ci; k < end; k++) {
++      if (atomic_load_explicit(&s->state[k], memory_order_acquire) != 2)
++        deferred_materialize_chunk(s, k);
++    }
++    return 1;
++  }
++  return 0;
++}
++
++static void res_materialize_deferred(struct resident *r);
++static void pagemod_stamp_clean(struct resident *r);
+ 
+ static struct resident residents[MAX_RESIDENT];
+ #define SMALL_BUFFER_CACHE 4096
+@@ -3390,36 +3528,52 @@ static void res_set_gpu_newer(struct resident *r, int newer) {
+   r->gpu_newer = 0;
+ }
+ 
+-static void res_destroy(struct resident *r) {
+-  unsigned k;
++static void img_views_destroy(struct img *im) {
++  for (unsigned k = 0; k < 8; k++) {
++    if (im->tv[k]) {
++      fb_drop_view(im->tv[k]);
++      vkDestroyImageView(dev, im->tv[k], 0);
++    }
++  }
++  for (unsigned k = 0; k < 16; k++) {
++    if (im->lv[k]) {
++      fb_drop_view(im->lv[k]);
++      vkDestroyImageView(dev, im->lv[k], 0);
++    }
++  }
++  if (im->v)
++    fb_drop_view(im->v);
++  vkDestroyImageView(dev, im->v, 0);
++}
+ 
++static void res_destroy(struct resident *r) {
+   if (r->live)
+     res_index_remove(r);
+   if (r->kind == RES_BUF)
+     draw_binding_cache_reset();
+   res_set_gpu_newer(r, 0);
++  if (r->alias) {
++    img_views_destroy(r->alias);
++    free(r->alias);
++  }
+   if (r->kind == RES_BUF) {
++    if (r->deferred)
++      res_materialize_deferred(r);
+     if (r->watched)
+       watch_buffer(r, 0);
++    if (r->host_map) {
++      vkUnmapMemory(dev, r->mem);
++      r->host_map = 0;
++      if (res_host_mapped_bytes >= r->host_map_size)
++        res_host_mapped_bytes -= r->host_map_size;
++      r->host_map_size = 0;
++    }
+     vkDestroyBuffer(dev, r->b, 0);
+     free(r->chunks), r->chunks = 0;
+     free(r->mdirty), r->mdirty = 0;
++    free(r->def_state), r->def_state = 0;
+   } else {
+-    for (k = 0; k < 8; k++) {
+-      if (r->im.tv[k]) {
+-        fb_drop_view(r->im.tv[k]);
+-        vkDestroyImageView(dev, r->im.tv[k], 0);
+-      }
+-    }
+-    for (k = 0; k < 16; k++) {
+-      if (r->im.lv[k]) {
+-        fb_drop_view(r->im.lv[k]);
+-        vkDestroyImageView(dev, r->im.lv[k], 0);
+-      }
+-    }
+-    if (r->im.v)
+-      fb_drop_view(r->im.v);
+-    vkDestroyImageView(dev, r->im.v, 0);
++    img_views_destroy(&r->im);
+     vkDestroyImage(dev, r->im.i, 0);
+   }
+   vkFreeMemory(dev, r->kind == RES_BUF ? r->mem : r->im.mem, 0);
+@@ -3449,6 +3603,8 @@ static void restart_point(void) {
+   _longjmp(job_fail, 2);
+ }
+ static uint64_t job_mark;
++// bindings taken from the arena's caches: they add nothing to it, but a job that has them depends on it
++static uint64_t arena_reuses;
+ static uint64_t spool_mark(void);
+ 
+ // what the current arena holds: unchanged since the job began means the job has bound nothing in this batch yet
+@@ -3459,7 +3615,7 @@ static uint64_t arena_mark(void) {
+   for (unsigned i = 0; i < HBLOCKS; i++) {
+     m += hblocks[cur_arena][i].used;
+   }
+-  return m + spool_mark();
++  return m + arena_reuses + spool_mark();
+ }
+ 
+ // a second of jobs, summed for the once-a-second line
+@@ -3484,6 +3640,10 @@ void pd_vk_flush(int wait) {
+ // flushes inside vk.c are counted by the function that asks
+ #define pd_vk_flush(w) flush_impl(w, __func__)
+ 
++static int gpu_busy(void) {
++  return batch_inflight && vkGetFenceStatus(dev, batch_fence) == VK_NOT_READY;
++}
++
+ static void flush_impl(int wait, const char *why) {
+   VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+   uint64_t t0 = now_us();
+@@ -3543,8 +3703,118 @@ static void flush_impl(int wait, const char *why) {
+     job_mark = arena_mark();
+ }
+ 
++static void res_materialize_deferred(struct resident *r) {
++  if (!r || !r->deferred)
++    return;
++  int slot = r->def_slot;
++  if (slot >= 0 && slot < DEFERRED_SLOTS)
++    atomic_store_explicit(&deferred_slots[slot].active, 0, memory_order_release);
++  if (r->def_hi > r->def_lo) {
++    mprotect((void *)r->def_lo, (size_t)(r->def_hi - r->def_lo), PROT_READ | PROT_WRITE);
++    uintptr_t r_base = (uintptr_t)(res_base + r->off);
++    for (uint32_t ci = 0; ci < r->def_nchunks; ci++) {
++      uint8_t st = atomic_load_explicit(&r->def_state[ci], memory_order_acquire);
++      if (st == 0 && r->host_map) {
++        uintptr_t c_lo = r->def_lo + (uintptr_t)ci * DEFERRED_CHUNK;
++        uintptr_t c_hi = c_lo + DEFERRED_CHUNK;
++        if (c_hi > r->def_hi)
++          c_hi = r->def_hi;
++        memcpy((void *)c_lo, (uint8_t *)r->host_map + (c_lo - r_base), (size_t)(c_hi - c_lo));
++        pd_vk_last.down_bytes += (uint32_t)(c_hi - c_lo);
++      }
++      atomic_store_explicit(&r->def_state[ci], 0, memory_order_relaxed);
++    }
++  }
++  r->deferred = 0;
++  r->def_slot = -1;
++  atomic_store_explicit(&r->def_faults, 0, memory_order_relaxed);
++  res_set_gpu_newer(r, 0);
++  pagemod_stamp_clean(r);
++}
++
++static int res_arm_deferred(struct resident *r) {
++  if (!deferred_handler_ready || !r->host_map || r->size < RES_CHUNKED || r->watched || r->managed || r->shared ||
++      !res_base || (uint64_t)r->off + r->size > res_bsize)
++    return 0;
++  size_t ps = deferred_page_size();
++  uintptr_t r_base = (uintptr_t)(res_base + r->off);
++  uintptr_t r_end = r_base + r->size;
++  uintptr_t lo = (r_base + ps - 1) & ~(ps - 1);
++  uintptr_t hi = r_end & ~(ps - 1);
++  if (hi <= lo)
++    return 0;
++  // Already armed: copy unaligned edges and re-arm any chunks previously materialized by CPU faults.
++  if (r->deferred) {
++    if (lo > r_base)
++      memcpy((void *)r_base, r->host_map, (size_t)(lo - r_base));
++    if (r_end > hi)
++      memcpy((void *)hi, (uint8_t *)r->host_map + (hi - r_base), (size_t)(r_end - hi));
++    if (atomic_load_explicit(&r->def_faults, memory_order_acquire) > 0) {
++      for (uint32_t ci = 0; ci < r->def_nchunks; ci++) {
++        if (atomic_load_explicit(&r->def_state[ci], memory_order_acquire) != 0) {
++          uintptr_t c_lo = r->def_lo + (uintptr_t)ci * DEFERRED_CHUNK;
++          uintptr_t c_hi = c_lo + DEFERRED_CHUNK;
++          if (c_hi > r->def_hi)
++            c_hi = r->def_hi;
++          atomic_store_explicit(&r->def_state[ci], 0, memory_order_release);
++          mprotect((void *)c_lo, (size_t)(c_hi - c_lo), PROT_NONE);
++        }
++      }
++      atomic_store_explicit(&r->def_faults, 0, memory_order_relaxed);
++    }
++    return 1;
++  }
++  int slot = -1;
++  for (int i = 0; i < DEFERRED_SLOTS; i++) {
++    if (!atomic_load_explicit(&deferred_slots[i].active, memory_order_relaxed)) {
++      slot = i;
++      break;
++    }
++  }
++  if (slot < 0)
++    return 0;
++  uint32_t nchunks = (uint32_t)(((hi - lo) + DEFERRED_CHUNK - 1) / DEFERRED_CHUNK);
++  if (r->def_nchunks != nchunks || !r->def_state) {
++    free(r->def_state);
++    r->def_state = calloc(nchunks, sizeof(*r->def_state));
++    if (!r->def_state) {
++      r->def_nchunks = 0;
++      return 0;
++    }
++    r->def_nchunks = nchunks;
++  } else {
++    for (uint32_t i = 0; i < nchunks; i++)
++      atomic_store_explicit(&r->def_state[i], 0, memory_order_relaxed);
++  }
++  if (lo > r_base)
++    memcpy((void *)r_base, r->host_map, (size_t)(lo - r_base));
++  if (r_end > hi)
++    memcpy((void *)hi, (uint8_t *)r->host_map + (hi - r_base), (size_t)(r_end - hi));
++  r->def_lo = lo, r->def_hi = hi, r->def_slot = slot;
++  atomic_store_explicit(&r->def_faults, 0, memory_order_relaxed);
++  deferred_slots[slot].lo = lo;
++  deferred_slots[slot].hi = hi;
++  deferred_slots[slot].r_base = r_base;
++  deferred_slots[slot].host_map = (uint8_t *)r->host_map;
++  deferred_slots[slot].state = r->def_state;
++  deferred_slots[slot].faults = &r->def_faults;
++  deferred_slots[slot].nchunks = nchunks;
++  atomic_store_explicit(&deferred_slots[slot].active, 1, memory_order_release);
++  if (mprotect((void *)lo, (size_t)(hi - lo), PROT_NONE) != 0) {
++    atomic_store_explicit(&deferred_slots[slot].active, 0, memory_order_release);
++    r->def_slot = -1;
++    return 0;
++  }
++  r->deferred = 1;
++  return 1;
++}
++
+ // what the GPU wrote into r, back into the bridge (the batch must have run)
+ static void res_readback(struct resident *r) {
++  if (r->kind == RES_BUF && r->deferred) {
++    res_materialize_deferred(r);
++    return;
++  }
+   // the bytes go back into the bridge: never past its end
+   if ((uint64_t)r->off + r->size > res_bsize) {
+     logmsg("AIRJITD: resident %s at 0x%x + %u past the bridge (%u bytes), not read back",
+@@ -3558,7 +3828,11 @@ static void res_readback(struct resident *r) {
+   range_hash_invalidate(r->off, r->size);
+   // the image can be one level of a larger texture whose other bytes still have to read as zero
+   pd_vk_zero_fill(r->off, r->size);
+-  if (r->kind == RES_BUF) {
++  if (r->kind == RES_BUF && r->host_map) {
++    memcpy(res_base + r->off, r->host_map, r->size);
++    pd_vk_last.down_bytes += r->size;
++    pagemod_stamp_clean(r);
++  } else if (r->kind == RES_BUF) {
+     // in pieces no larger than a staging block piece, a big buffer is never mapped whole
+     for (uint32_t at = 0; at < r->size; at += 4u << 20) {
+       uint32_t len = r->size - at < (4u << 20) ? r->size - at : 4u << 20;
+@@ -3572,6 +3846,7 @@ static void res_readback(struct resident *r) {
+       from_map(res_base + r->off + at, st.map, len);
+     }
+     pd_vk_last.down_bytes += r->size;
++    pagemod_stamp_clean(r);
+   } else if (r->kind == RES_DEPTH) {
+     read_depth(res_base, &r->im);
+   } else {
+@@ -3579,7 +3854,8 @@ static void res_readback(struct resident *r) {
+     read_imgs(res_base, &im, 1);
+   }
+   direct = 0;
+-  res_set_gpu_newer(r, 0);
++  if (!r->shared)
++    res_set_gpu_newer(r, 0);
+ }
+ 
+ // every buffer the GPU wrote, read back with one submission per group of staging pieces
+@@ -3597,8 +3873,10 @@ static void readback_group(VkCommandBuffer cb, struct readback_piece *piece, uns
+   for (unsigned k = 0; k < np; k++) {
+     from_map(res_base + piece[k].r->off + piece[k].at, piece[k].st.map, piece[k].len);
+     pd_vk_last.down_bytes += piece[k].len;
+-    if (piece[k].at + piece[k].len >= piece[k].r->size)
++    if (piece[k].at + piece[k].len >= piece[k].r->size) {
+       res_set_gpu_newer(piece[k].r, 0);
++      pagemod_stamp_clean(piece[k].r);
++    }
+   }
+ }
+ 
+@@ -3622,7 +3900,7 @@ static void res_readback_buffers(void) {
+       continue;
+     }
+     if (r->live && r->kind == RES_BUF)
+-      todo[n++] = r, finish_read_bytes += r->size, finish_managed_bytes += in_managed(r->off, r->size) ? r->size : 0;
++      todo[n++] = r;
+   }
+   direct = 1;
+   for (unsigned i = 0; i < n; i++) {
+@@ -3635,6 +3913,17 @@ static void res_readback_buffers(void) {
+       continue;
+     }
+     range_hash_invalidate(r->off, r->size);
++    if (res_arm_deferred(r))
++      continue;
++    finish_read_bytes += r->size;
++    finish_managed_bytes += in_managed(r->off, r->size) ? r->size : 0;
++    if (r->host_map) {
++      memcpy(res_base + r->off, r->host_map, r->size);
++      pd_vk_last.down_bytes += r->size;
++      res_set_gpu_newer(r, 0);
++      pagemod_stamp_clean(r);
++      continue;
++    }
+     for (uint32_t at = 0; at < r->size; at += 4u << 20) {
+       uint32_t len = r->size - at < (4u << 20) ? r->size - at : 4u << 20;
+       VkBufferCopy c;
+@@ -3657,8 +3946,23 @@ static void res_readback_buffers(void) {
+   direct = 0;
+ }
+ 
++// after a waiting flush: nothing needs what the arena holds. A job that goes on from here keeps what it bound
++static int arena_spare(void) {
++  return !in_job || restart_pending || arena_mark() == job_mark;
++}
++
++// the readbacks so far have run, so their staging goes back before it uses up what may be mapped
++static void readback_trim(void) {
++  map_limits();
++  if (mapped_bytes <= map_budget / 2 && arena.nbuf <= ARENA_BUFS / 2)
++    return;
++  arena_free();
++  trim_blocks(map_budget / 4);
++  job_mark = arena_mark();
++}
++
+ static int sync_range(uint32_t off, uint32_t len) {
+-  int n = 0;
++  int n = 0, trim = 0;
+ 
+   for (unsigned i = 0; i < newer_count;) {
+     struct resident *r = &residents[newer_residents[i]];
+@@ -3667,9 +3971,15 @@ static int sync_range(uint32_t off, uint32_t len) {
+       i++;
+       continue;
+     }
+-    if (!n++)
++    if (!n++) {
+       pd_vk_flush(1);
++      trim = arena_spare();
++    }
+     res_readback(r);
++    if (trim)
++      readback_trim();
++    if (r->gpu_newer)
++      i++;
+   }
+   restart_point();
+   return n;
+@@ -3685,8 +3995,13 @@ void pd_vk_sync(uint32_t off, uint32_t len) {
+ }
+ 
+ static void vk_sync_locked(uint32_t off, uint32_t len) {
+-  if (state != 1 || !resident_mode || _setjmp(job_fail))
++  if (state != 1 || !resident_mode)
++    return;
++  if (_setjmp(job_fail)) {
++    direct = 0;
++    logmsg("AIRJITD: vulkan results at 0x%x + %u not all read back: %s", off, len, reason);
+     return;
++  }
+   sync_range(off, len);
+ }
+ 
+@@ -3817,6 +4132,8 @@ void pd_vk_modified(uint32_t off, uint32_t len) {
+ 
+     if (!overlaps(r, off, len))
+       continue;
++    if (r->deferred)
++      res_materialize_deferred(r);
+     if (r->managed && r->mdirty) {
+       uint32_t lo = off > r->off ? off - r->off : 0;
+       uint64_t end = (uint64_t)off + len - r->off;
+@@ -3863,14 +4180,22 @@ static void vk_dirty_locked(uint32_t off, uint32_t len) {
+   range_hash_invalidate(off, len);
+   externals_written(off, len);
+   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
+-    if (overlaps(&residents[i], off, len))
++    if (overlaps(&residents[i], off, len)) {
++      if (residents[i].deferred)
++        res_materialize_deferred(&residents[i]);
+       residents[i].stale = 1, res_set_gpu_newer(&residents[i], 0);
++    }
+   }
+ }
+ 
+ void pd_vk_set_resident(int on, uint8_t *base, uint32_t bsize) {
+-  if (!on || res_base != base || res_bsize != bsize)
++  if (!on || res_base != base || res_bsize != bsize) {
++    for (unsigned i = 0; i < MAX_RESIDENT; i++) {
++      if (residents[i].live && residents[i].deferred)
++        res_materialize_deferred(&residents[i]);
++    }
+     pd_vk_zero_fill(0, 0xffffffffu);
++  }
+   if (!on || res_base != base || res_bsize != bsize) {
+     range_hash_invalidate_all();
+     if (!watch_reset()) {
+@@ -3903,14 +4228,15 @@ static void res_written(struct resident *r) {
+ // what res_slot did this second, reported with the transfer line
+ static struct { uint64_t hits, stale_hits, misses, walked, syncs, sync_bytes, sync_us, inside, wide; } slot_stats;
+ 
+-static struct resident *res_oldest(void) {
++// written: also those only the GPU has the contents of
++static struct resident *res_oldest(int written) {
+   struct resident *lru = 0;
+ 
+   // out of date ones first, most are what is left of freed resources
+   for (unsigned i = 0; i < res_cap; i++) {
+     struct resident *s = &residents[i];
+ 
+-    if (s->live && !s->gpu_newer && (!in_job || s->used <= job_use_mark) &&
++    if (s->live && (written || !s->gpu_newer) && !s->shared && (!in_job || s->used <= job_use_mark) &&
+         (!lru || (s->stale != lru->stale ? s->stale : s->used < lru->used)))
+       lru = s;
+   }
+@@ -3957,6 +4283,8 @@ static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int
+       slot_stats.sync_us += now_us() - ss;
+       if (r)
+         r->stale = 1;
++      if (s->shared)
++        i++;
+     } else
+       i++;
+   }
+@@ -3978,17 +4306,26 @@ static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int
+       r = &residents[i];
+   }
+   if (!r)
+-    lru = res_oldest();
++    lru = res_oldest(0);
+   pd_vk_last.res_lru_us += now_us() - overlap_ts;
+   // full: the least recently used go, once nothing in flight uses them. Many at a time, each flush waits for the GPU
+   if (!r) {
++    int written = !lru;
++
++    if (written)
++      lru = res_oldest(1);
+     if (!lru)
+       decline("resident table full");
+     pd_vk_flush(1);
++    int trim = arena_spare();
+     r = lru;
+     for (i = 0; i < 1 + res_cap / 16 && lru; i++) {
++      if (lru->gpu_newer)
++        res_readback(lru);
++      if (trim)
++        readback_trim();
+       res_destroy(lru);
+-      lru = res_oldest();
++      lru = res_oldest(written);
+     }
+     restart_point();
+   }
+@@ -3999,12 +4336,16 @@ static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int
+   return r;
+ }
+ 
+-// a resident buffer's device-local buffer and memory
++// a resident buffer's device-local (and when UMA-cached, persistently host-mapped) buffer and memory
+ static void res_buffer_memory(struct resident *r, uint32_t size) {
+   VkBufferCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+   VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+   VkMemoryRequirements rq;
++  VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++  int use_host = 0;
+ 
++  r->host_map = 0, r->host_map_size = 0, r->def_slot = -1;
+   ci.size = size ? (size + 15) & ~(VkDeviceSize)15 : 16;
+   // texel buffer usage too: a texture_buffer binds these bytes through a view
+   ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+@@ -4015,13 +4356,33 @@ static void res_buffer_memory(struct resident *r, uint32_t size) {
+     decline("resident buffer");
+   }
+   vkGetBufferMemoryRequirements(dev, r->b, &rq);
+-  ai.allocationSize = rq.size, ai.memoryTypeIndex = mem_type_pref(rq.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++  ai.allocationSize = rq.size;
++  if (!in_private(r->off, size) && size >= RES_HOST_MAP_MIN && rq.size <= RES_HOST_MAP_MAX &&
++      res_host_mapped_bytes + rq.size <= RES_HOST_MAP_BUDGET) {
++    for (uint32_t i = 0; i < memprops.memoryTypeCount; i++) {
++      if ((rq.memoryTypeBits & (1u << i)) && (memprops.memoryTypes[i].propertyFlags & uma) == uma) {
++        ai.memoryTypeIndex = i;
++        use_host = 1;
++        break;
++      }
++    }
++  }
++  if (!use_host)
++    ai.memoryTypeIndex = mem_type_pref(rq.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   if (vkAllocateMemory(dev, &ai, 0, &r->mem) != VK_SUCCESS) {
+     vkDestroyBuffer(dev, r->b, 0);
+     r->live = 0;
+     decline("no device memory for a %u byte buffer", size);
+   }
+   vkBindBufferMemory(dev, r->b, r->mem, 0);
++  if (use_host) {
++    if (vkMapMemory(dev, r->mem, 0, VK_WHOLE_SIZE, 0, &r->host_map) == VK_SUCCESS) {
++      r->host_map_size = rq.size;
++      res_host_mapped_bytes += rq.size;
++    } else {
++      r->host_map = 0;
++    }
++  }
+   pd_vk_last.allocs++;
+ }
+ 
+@@ -4119,6 +4480,22 @@ static uint64_t pagemod_newest(uint32_t off, uint32_t len) {
+   return g;
+ }
+ 
++// after reading GPU output back into res_base, clear kernel dirty bits for this range and advance
++// the resident's generation stamps so our own readback does not trigger a bogus re-upload on the next submit
++static void pagemod_stamp_clean(struct resident *r) {
++  if (!r || !r->chunk_gens || pagemod_state != 1 || !res_base || !r->size)
++    return;
++  if (pagemod_take(r->off, r->size) != 0)
++    return;
++  if (r->chunks) {
++    unsigned n = (r->size + RES_CHUNK - 1) / RES_CHUNK;
++    for (unsigned i = 0; i < n; i++)
++      r->chunks[i] = pagemod_now;
++  } else {
++    r->hash = pagemod_now;
++  }
++}
++
+ // a big buffer's chunk hashes, spread over threads: one core's memory bandwidth caps a lone scan
+ #define HASH_THREADS 8
+ struct hash_job {
+@@ -4194,6 +4571,44 @@ static VkBuffer res_buffer_chunked(uint8_t *base, uint32_t off, uint32_t size, i
+   }
+   all = fresh || r->stale;
+   r->binds++;
++  // Demand-faulted buffer: if stale/fresh, materialize first so the full chunked path uploads;
++  // otherwise sync only chunks the CPU actually touched since the last finish.
++  if (r->deferred && all)
++    res_materialize_deferred(r);
++  if (r->deferred && r->host_map) {
++    uintptr_t r_base = (uintptr_t)(res_base + r->off);
++    uintptr_t r_end = r_base + r->size;
++    uint32_t faults = atomic_load_explicit(&r->def_faults, memory_order_acquire);
++    int has_edges = (r->def_lo > r_base) || (r_end > r->def_hi);
++    if (faults == 0 && !has_edges)
++      goto done;
++    if (batch || batch_inflight)
++      pd_vk_flush(1);
++    if (r->def_lo > r_base)
++      memcpy(r->host_map, (void *)r_base, (size_t)(r->def_lo - r_base));
++    if (r_end > r->def_hi)
++      memcpy((uint8_t *)r->host_map + (r->def_hi - r_base), (void *)r->def_hi, (size_t)(r_end - r->def_hi));
++    if (faults > 0) {
++      for (uint32_t ci = 0; ci < r->def_nchunks; ci++) {
++        if (atomic_load_explicit(&r->def_state[ci], memory_order_acquire) == 2) {
++          uintptr_t c_lo = r->def_lo + (uintptr_t)ci * DEFERRED_CHUNK;
++          uintptr_t c_hi = c_lo + DEFERRED_CHUNK;
++          if (c_hi > r->def_hi)
++            c_hi = r->def_hi;
++          size_t c_len = (size_t)(c_hi - c_lo);
++          memcpy((uint8_t *)r->host_map + (c_lo - r_base), (void *)c_lo, c_len);
++          pd_vk_last.up_bytes += (uint32_t)c_len;
++          atomic_store_explicit(&r->def_state[ci], 0, memory_order_release);
++          mprotect((void *)c_lo, c_len, PROT_NONE);
++        }
++      }
++      atomic_store_explicit(&r->def_faults, 0, memory_order_relaxed);
++    }
++    r->stale = 0, r->scan_epoch = hash_epoch;
++    if (restart_pending)
++      restart_point();
++    goto done;
++  }
+   if (!all && r->gpu_newer && (!r->managed || !r->mdirty_count))
+     goto done;
+   if (!all && !r->managed && !r->watched && r->scan_epoch == hash_epoch)
+@@ -4253,6 +4668,16 @@ static VkBuffer res_buffer_chunked(uint8_t *base, uint32_t off, uint32_t size, i
+         continue;
+       if (r->managed && r->mdirty[i])
+         r->mdirty[i] = 0, r->mdirty_count--;
++      if (r->host_map) {
++        if (!all && (batch || batch_inflight))
++          pd_vk_flush(1);
++        ts = now_us();
++        memcpy((uint8_t *)r->host_map + at, base + off + at, len);
++        pd_vk_last.buffer_copy_us += now_us() - ts;
++        r->chunks[i] = h;
++        pd_vk_last.up_bytes += len;
++        continue;
++      }
+       if (!st.b)
+         st = new_buf(RES_STAGE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+       ts = now_us();
+@@ -4277,6 +4702,8 @@ static VkBuffer res_buffer_chunked(uint8_t *base, uint32_t off, uint32_t size, i
+   }
+   r->stale = 0, r->scan_epoch = hash_epoch;
+   free(hashes);
++  if (restart_pending)
++    restart_point();
+   // what the job bound before went with its batch. The last copies are submitted first, a restart drops the open batch
+   if (split) {
+     pd_vk_flush(0);
+@@ -4365,6 +4792,12 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
+       return s->b;
+     }
+   }
++  if (!writes && size <= RES_SMALL_BUFFER && (r = res_lookup(off, size, 0x627566ull, RES_BUF)) && r->gpu_newer && !r->stale) {
++    r->used = ++use_clock;
++    if (out)
++      *out = 0;
++    return r->b;
++  }
+   if (!writes && size <= RES_SMALL_BUFFER && !in_managed(off, size)) {
+     struct buf b = { 0 };
+     uint64_t ts = now_us();
+@@ -4402,7 +4835,7 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
+       watch_disable("small-buffer page scan failed");
+     if (same && dirty == 0) {
+       res_boff = cached->boff, res_brange = size;
+-      small_buffer_reuse_hits++, small_buffer_reuse_bytes += size;
++      small_buffer_reuse_hits++, arena_reuses++, small_buffer_reuse_bytes += size;
+       if (out)
+         *out = 0;
+       return cached->b;
+@@ -4414,7 +4847,7 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
+         (by_pages ? cached->gen && pagemod_newest(off, size) <= cached->gen : !cached->gen && now_hash == cached->hash)) {
+       small_buffer_track(cached, off, size);
+       res_boff = cached->boff, res_brange = size;
+-      small_buffer_reuse_hits++, small_buffer_reuse_bytes += size;
++      small_buffer_reuse_hits++, arena_reuses++, small_buffer_reuse_bytes += size;
+       if (out)
+         *out = 0;
+       return cached->b;
+@@ -4489,18 +4922,18 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
+     }
+     pd_vk_last.buffer_scan_us += now_us() - th;
+     if (changed && !r->gpu_newer) {
+-    struct buf st = new_buf(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+-    VkBufferCopy c = { st.off, 0, size };
+-    VkCommandBuffer cb = begin();
+-
+-    logv2("AIRJITD:   upload through staging %p + %u", st.map, size);
+-    th = now_us();
+-    to_map(st.map, base + off, size);
+-    pd_vk_last.buffer_copy_us += now_us() - th;
+-    vkCmdCopyBuffer(cb, st.b, r->b, 1, &c);
+-    submit(cb);
+-    pd_vk_last.up_bytes += size;
+-    r->hash = h, r->stale = 0;
++      struct buf st = new_buf(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++      VkBufferCopy c = { st.off, 0, size };
++      VkCommandBuffer cb = begin();
++
++      logv2("AIRJITD:   upload through staging %p + %u", st.map, size);
++      th = now_us();
++      to_map(st.map, base + off, size);
++      pd_vk_last.buffer_copy_us += now_us() - th;
++      vkCmdCopyBuffer(cb, st.b, r->b, 1, &c);
++      submit(cb);
++      pd_vk_last.up_bytes += size;
++      r->hash = h, r->stale = 0;
+     }
+   }
+   if (out)
+@@ -4508,6 +4941,25 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
+   return r->b;
+ }
+ 
++// whether one buffer the GPU wrote has all of the range, and no other newer copy has a part of it: it is bound there
++static int gpu_holds(uint32_t off, uint32_t size) {
++  int holds = 0;
++
++  if (bisect() & 1)
++    return 0;
++  for (unsigned i = 0; i < newer_count; i++) {
++    struct resident *s = &residents[newer_residents[i]];
++
++    if (!overlaps(s, off, size))
++      continue;
++    if (holds || s->kind != RES_BUF || !s->b || off < s->off || (uint64_t)off + size > (uint64_t)s->off + s->size ||
++        (lim.bind_align > 1 && (off - s->off) % lim.bind_align))
++      return 0;
++    holds = 1;
++  }
++  return holds;
++}
++
+ // a buffer the gpu wrote is read back before the job allocates, as a sync while binding frees the job's own buffers.
+ // only a resident buffer matching a large binding exactly stays on the gpu, res_buffer then uses it as is
+ static void presync_buffers(const struct PDDrawBuffer *bufs, unsigned n) {
+@@ -4518,14 +4970,10 @@ static void presync_buffers(const struct PDDrawBuffer *bufs, unsigned n) {
+     if (!b->size)
+       continue;
+     exact = res_lookup(b->off, b->size, 0x627566ull, RES_BUF);
+-    if (exact && !exact->stale) {
+-      if (exact->gpu_newer && b->size <= RES_SMALL_BUFFER) {
+-        // small GPU-written buffers are staged through bridge memory on their next read
+-        sync_range(b->off, b->size);
+-        pd_vk_dirty(b->off, b->size);
+-      }
++    if (exact && !exact->stale)
++      continue;
++    if (gpu_holds(b->off, b->size))
+       continue;
+-    }
+     for (unsigned k = 0; k < newer_count; k++) {
+       struct resident *s = &residents[newer_residents[k]];
+ 
+@@ -4546,6 +4994,46 @@ static uint64_t layout_key(const struct PDDrawTex *t, const struct PDTexLayout *
+   return l ? fnv((const uint8_t *)l, sizeof(*l), k) : k;
+ }
+ 
++// images in memory shared with other processes
++static unsigned nshared;
++
++static struct resident *shared_at(uint32_t off, uint64_t end) {
++  for (unsigned i = 0; nshared && i < MAX_RESIDENT; i++) {
++    if (residents[i].live && residents[i].shared && residents[i].off >= off && residents[i].off < end)
++      return &residents[i];
++  }
++  return 0;
++}
++
++// an 8 bit format and its sRGB form, which views of one image can switch between
++static uint32_t share_pair(uint32_t fmt) {
++  switch (fmt) {
++  case 0: return 18;
++  case 18: return 0;
++  case 4: return 17;
++  case 17: return 4;
++  default: return UINT32_MAX;
++  }
++}
++
++static struct img *share_alias(struct resident *r, const struct PDDrawTex *t) {
++  VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
++
++  if (r->alias)
++    return r->alias;
++  vi.image = r->im.i, vi.format = fmts[t->fmt].vk, vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
++  vi.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++  VkImageView v;
++  CK(vkCreateImageView(dev, &vi, 0, &v));
++  if (!(r->alias = calloc(1, sizeof(*r->alias)))) {
++    vkDestroyImageView(dev, v, 0);
++    decline("no memory");
++  }
++  r->alias->i = r->im.i, r->alias->v = v, r->alias->f = vi.format, r->alias->t = *t;
++  r->alias->aspect = VK_IMAGE_ASPECT_COLOR_BIT, r->alias->res = r;
++  return r->alias;
++}
++
+ // a texture or colour attachment kept on the device, uploaded when its bytes were marked written
+ static struct img *res_image(uint8_t *base, uint32_t bsize, const struct PDDrawTex *t, const struct PDTexLayout *l, int dim3,
+                              struct resident **out) {
+@@ -4558,6 +5046,16 @@ static struct img *res_image(uint8_t *base, uint32_t bsize, const struct PDDrawT
+     l = 0;
+   if (t->fmt >= NFMTS)
+     decline("texture format %u", t->fmt);
++  if (nshared && !l && (r = shared_at(t->off, t->off + 1)) && r->off == t->off && r->im.t.w == t->w && r->im.t.h == t->h &&
++      r->im.t.bpr == t->bpr && (r->im.t.fmt == t->fmt || share_pair(r->im.t.fmt) == t->fmt)) {
++    if (r->stale)
++      img_upload(&r->im, base);
++    r->stale = 0, r->used = ++use_clock;
++    res_set_gpu_newer(r, 1);
++    if (out)
++      *out = r;
++    return r->im.t.fmt == t->fmt ? &r->im : share_alias(r, t);
++  }
+   tex_regions(t, l, t->fmt, cp, TEX_REGIONS, &span);
+   r = res_slot(t->off, (uint32_t)span, layout_key(t, l, dim3), RES_IMG, &fresh);
+   if (fresh) {
+@@ -4613,6 +5111,144 @@ static struct img *res_depth(uint8_t *base, uint32_t bsize, const struct PDDrawT
+   return &r->im;
+ }
+ 
++static int vk_share_locked(const struct PDDrawTex *t, uint32_t pitch, uint64_t size, int in, int *out, uint64_t *made) {
++  VkExternalMemoryImageCreateInfo ex = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
++  VkImageDrmFormatModifierExplicitCreateInfoEXT mod = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT };
++  VkImageFormatListCreateInfo list = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
++  VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
++  VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
++  VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++  VkExportMemoryAllocateInfo give = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
++  VkImportMemoryFdInfoKHR take = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
++  VkMemoryRequirements rq;
++  VkBufferImageCopy cp[TEX_REGIONS];
++  VkFormat formats[2];
++  VkSubresourceLayout plane = { 0 };
++  struct resident *volatile r = 0;
++  VkFormatProperties can;
++  uint64_t span;
++  int fresh;
++
++  if (state != 1 || !resident_mode || !vkGetMemoryFdKHR || t->fmt >= NFMTS || fmts[t->fmt].kind == 'c' || fmts[t->fmt].kind == 'd' ||
++      t->fmt == 2 || pitch % fmts[t->fmt].bpp || pitch < fmt_row_bytes(t->fmt, t->w))
++    return -1;
++  if (_setjmp(job_fail)) {
++    if (r && r->live)
++      res_destroy(r);
++    return -1;
++  }
++  format_props(fmts[t->fmt].vk, &can);
++  // what a shader may do with the usual image it has to be able to do with rows as well
++  if (!(can.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ||
++      (can.optimalTilingFeatures & ~can.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
++    decline("no linear format %u", t->fmt);
++  tex_regions(t, 0, t->fmt, cp, TEX_REGIONS, &span);
++  pd_vk_flush(1);
++  for (unsigned i = 0; i < MAX_RESIDENT; i++) {
++    if (residents[i].live && overlaps(&residents[i], t->off, (uint32_t)span))
++      res_destroy(&residents[i]);
++  }
++  r = res_slot(t->off, (uint32_t)span, layout_key(t, 0, 0), RES_IMG, &fresh);
++  r->im.t = *t, r->im.f = fmts[t->fmt].vk, r->im.aspect = VK_IMAGE_ASPECT_COLOR_BIT, r->im.res = r;
++  ex.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++  plane.rowPitch = pitch;
++  // modifier 0: rows one after another, as the CPU reads a surface
++  mod.drmFormatModifierPlaneCount = 1, mod.pPlaneLayouts = &plane;
++  ci.pNext = &mod, mod.pNext = &ex;
++  ci.imageType = VK_IMAGE_TYPE_2D, ci.format = r->im.f, ci.extent = (VkExtent3D){ t->w, t->h, 1 };
++  ci.mipLevels = ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  if (can.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
++    ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++  if (share_pair(t->fmt) != UINT32_MAX) {
++    formats[0] = ci.format, formats[1] = fmts[share_pair(t->fmt)].vk;
++    list.viewFormatCount = 2, list.pViewFormats = formats, ex.pNext = &list;
++    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++  }
++  CK(vkCreateImage(dev, &ci, 0, &r->im.i));
++  vkGetImageMemoryRequirements(dev, r->im.i, &rq);
++  ai.allocationSize = rq.size > size ? rq.size : size;
++  if (in < 0) {
++    ai.memoryTypeIndex = mem_type_pref(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++    give.handleTypes = ex.handleTypes, ai.pNext = &give;
++  } else {
++    VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
++
++    CK(vkGetMemoryFdPropertiesKHR(dev, ex.handleTypes, in, &fp));
++    ai.allocationSize = size;
++    ai.memoryTypeIndex = mem_type_pref(rq.memoryTypeBits & fp.memoryTypeBits, 0, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++    take.handleType = ex.handleTypes, take.fd = in, ai.pNext = &take;
++  }
++  if (rq.size > ai.allocationSize)
++    decline("shared memory of %llu bytes for an image of %llu", (unsigned long long)size, (unsigned long long)rq.size);
++  CK(vkAllocateMemory(dev, &ai, 0, &r->im.mem));
++  CK(vkBindImageMemory(dev, r->im.i, r->im.mem, 0));
++  if (in < 0) {
++    VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
++    void *map;
++
++    // the driver only gives other processes a mapping of memory that was allocated as mappable, and says so once mapped
++    CK(vkMapMemory(dev, r->im.mem, 0, VK_WHOLE_SIZE, 0, &map));
++    vkUnmapMemory(dev, r->im.mem);
++    gi.memory = r->im.mem, gi.handleType = ex.handleTypes;
++    CK(vkGetMemoryFdKHR(dev, &gi, out));
++    *made = ai.allocationSize;
++  }
++  vi.image = r->im.i, vi.format = r->im.f, vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
++  vi.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++  CK(vkCreateImageView(dev, &vi, 0, &r->im.v));
++  // a linear image keeps its bytes through this, another process may have drawn already
++  direct = 1;
++  VkCommandBuffer cb = begin();
++  barrier(cb, r->im.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++  submit(cb);
++  direct = 0;
++  r->shared = 1, r->stale = 0, nshared++;
++  res_set_gpu_newer(r, 1);
++  return 0;
++}
++
++int pd_vk_share(const struct PDDrawTex *t, uint32_t pitch, uint64_t size, int in, int *out, uint64_t *made) {
++  int rc;
++
++  pd_vk_lock();
++  rc = vk_share_locked(t, pitch, size, in, out, made);
++  direct = 0;
++  if (rc)
++    logv("AIRJITD: surface %ux%u format %u pitch %u not shared: %s", t->w, t->h, t->fmt, pitch, reason);
++  pd_vk_unlock();
++  return rc;
++}
++
++void pd_vk_unshare(uint32_t off) {
++  struct resident *r;
++
++  pd_vk_lock();
++  if ((r = shared_at(off, (uint64_t)off + 1))) {
++    pd_vk_flush(1);
++    nshared--;
++    res_destroy(r);
++  }
++  pd_vk_unlock();
++}
++
++void pd_vk_share_finish(uint32_t off) {
++  struct resident *r;
++
++  pd_vk_lock();
++  if (!_setjmp(job_fail)) {
++    if ((r = shared_at(off, (uint64_t)off + 1)) && r->stale) {
++      img_upload(&r->im, res_base);
++      r->stale = 0;
++      res_set_gpu_newer(r, 1);
++    }
++    pd_vk_flush(1);
++  }
++  pd_vk_unlock();
++}
++
+ // a pass's clear on the GPU: nonzero when the attachment is resident and the clear was recorded
+ static int vk_clear_locked(const struct PDDrawTex *t, const float *value, uint32_t stencil, int which);
+ 
+@@ -4885,7 +5521,23 @@ struct shader {
+   uint64_t job, used;
+ };
+ 
+-static struct shader shaders[512];
++static struct shader shaders[1024];
++
++// AIRJITD_VK_REJECTED=DIR keeps the SPIR-V of pipelines the driver refused
++static void keep_rejected(const struct shader *s, const char *stage, int result) {
++  const char *dir = getenv("AIRJITD_VK_REJECTED");
++  char path[512];
++  FILE *f;
++
++  logmsg("AIRJITD: driver rejected %s shader %016llx (%d)", stage, (unsigned long long)s->key, result);
++  if (!dir || !s->words)
++    return;
++  snprintf(path, sizeof(path), "%s/%016llx.%s.spv", dir, (unsigned long long)s->key, stage);
++  if ((f = fopen(path, "wb"))) {
++    fwrite(s->words, 4, s->nwords, f);
++    fclose(f);
++  }
++}
+ static unsigned nshaders;
+ static uint64_t shader_clock;
+ 
+@@ -4959,7 +5611,7 @@ struct pin_plan {
+   unsigned n;
+   struct { uint32_t metal, off, size; } r[128];
+ };
+-static struct pin_plan plans[16];
++static struct pin_plan plans[256];
+ static unsigned nplans, plan_next;
+ 
+ static uint64_t pin_min_bytes(void) {
+@@ -4971,6 +5623,9 @@ static uint64_t pin_min_bytes(void) {
+ static uint64_t pin_key(const struct pin_plan *p, const struct a2s_pin *pins, unsigned npins) {
+   uint64_t h = 1469598103934665603ull;
+ 
++  if (!p->n)
++    return 0;
++
+   for (unsigned i = 0; i < p->n; i++) {
+     for (unsigned j = 0; j < npins; j++) {
+       if (pins[j].metal != p->r[i].metal)
+@@ -5000,7 +5655,9 @@ static uint64_t function_hash(const uint8_t *mtl, uint32_t size) {
+ 
+ static struct shader *translate_pinned(const uint8_t *mtl, uint32_t size, uint32_t set, uint32_t pcb,
+                                        const struct a2s_pin *pins, unsigned npins) {
+-  struct a2s_options o = { 1, set, pcb, 0, !lim.quad_compute, 0, !lim.dyn_image_index, !lim.demote, pins, npins };
++  // half results keep float precision: rounding each costs several instructions, and Mesa's Haswell driver gets
++  // OpQuantizeToF16 wrong
++  struct a2s_options o = { 0, set, pcb, 0, !lim.quad_compute, 0, !lim.dyn_image_index, !lim.demote, pins, npins };
+   o.clip_distance = (int)lim.clip_distance;
+   uint64_t t0 = now_us();
+   uint64_t key = function_hash(mtl, size) ^ ((uint64_t)set << 56 | (uint64_t)pcb << 40);
+@@ -5061,7 +5718,7 @@ static struct shader *translate_pinned(const uint8_t *mtl, uint32_t size, uint32
+     free(s->words), free(s->refl), s->words = 0, s->refl = 0;
+     decline("shader module rejected");
+   }
+-  if (npins && !plan) {
++  if (npins && !plan && s->refl->npinned) {
+     uint64_t base_key = key;
+ 
+     // the first translation: remember which bytes it depended on, key it by their values. With every
+@@ -5395,8 +6052,9 @@ static VkFramebuffer cached_fb(VkRenderPass rp, const VkImageView *v, uint32_t n
+   }
+   uint64_t tf = now_us();
+ 
++  // the batch being recorded may use it, so it goes with the arena
+   if (fbcache[slot].fb)
+-    vkDestroyFramebuffer(dev, fbcache[slot].fb, 0);
++    arena.fbs[arena.nfb++] = fbcache[slot].fb;
+   memset(&fbcache[slot], 0, sizeof(fbcache[slot]));
+   fbi.renderPass = rp, fbi.attachmentCount = n, fbi.pAttachments = v;
+   fbi.width = w, fbi.height = h, fbi.layers = 1;
+@@ -5788,7 +6446,7 @@ static VkDescriptorSet fill_set(struct stage_res *s, VkDescriptorSetLayout l) {
+   unsigned n = 0;
+ 
+   if (dset_cache[cur_arena][slot].set && dset_cache[cur_arena][slot].hash == hash && dset_cache[cur_arena][slot].layout == l) {
+-    dset_cache_hits++;
++    dset_cache_hits++, arena_reuses++;
+     return dset_cache[cur_arena][slot].set;
+   }
+   dset_cache_misses++;
+@@ -6156,6 +6814,7 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
+     VkResult pr = vkCreateComputePipelines(dev, pcache, 1, &cpi, 0, &pp->p);
+     if (pr != VK_SUCCESS || !pp->p) {
+       pp->key = 0, pp->p = VK_NULL_HANDLE;
++      keep_rejected(sh, "comp", pr);
+       decline("compute pipeline rejected (%d)", (int)pr);
+     }
+   }
+@@ -6166,8 +6825,16 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
+   t0 = now_us();
+   cb = begin();
+   job_fence(cb);
+-  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->p);
+-  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->pl, 0, 1, &set, 0, 0);
++  if (!resident_mode || cb != batch || bound_comp_pipeline != pp->p) {
++    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->p);
++    if (resident_mode && cb == batch)
++      bound_comp_pipeline = pp->p;
++  }
++  if (!resident_mode || cb != batch || bound_comp_layout != pp->pl || bound_comp_set != set) {
++    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->pl, 0, 1, &set, 0, 0);
++    if (resident_mode && cb == batch)
++      bound_comp_layout = pp->pl, bound_comp_set = set;
++  }
+   push_words(sh->refl, pc, grid);
+   if (sh->refl->npc) {
+     vkCmdPushConstants(cb, pp->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sh->refl->npc * 4, pc);
+@@ -6419,10 +7086,10 @@ static int run_job(int (*fn)(void *, uint8_t *, uint32_t), void *r, uint8_t *bas
+       trim_blocks(map_budget / 4);
+     }
+     // a batch whose arena is filling up runs now; cap batch size and staging so Venus never stalls on a giant CS or exhausts hostmem
+-    if (arena.nbuf > ARENA_BUFS - 64 || arena.nmem > ARENA_BUFS || arena.nview > ARENA_VIEWS - 32 || arena.nbview > ARENA_VIEWS - 32 || arena.npool > ARENA_POOLS - 4 || arena.nimg > 48 ||
++    if (arena.nbuf > ARENA_BUFS - 64 || arena.nmem > ARENA_BUFS || arena.nview > ARENA_VIEWS - 32 || arena.nbview > ARENA_VIEWS - 32 || arena.npool > ARENA_POOLS - 4 || arena.nfb > ARENA_POOLS - 4 || arena.nimg > 48 ||
+         vis_queries[cur_arena].n == VIS_QUERIES)
+       pd_vk_flush(1);
+-    else if (batch && (batch_jobs >= 32 || sblocks[cur_arena][0][1].used > 0 || sblocks[cur_arena][2][1].used > 0))
++    else if (batch && ((batch_jobs >= BATCH_JOBS || (in_pass && batch_jobs >= 32 && !gpu_busy())) || sblocks[cur_arena][0][1].used > 0 || sblocks[cur_arena][2][1].used > 0))
+       pd_vk_flush(0);
+   again:
+     in_job = 1, restart_pending = 0, job_mark = arena_mark(), job_use_mark = use_clock;
+@@ -6797,6 +7464,7 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
+     VkResult pr = vkCreateGraphicsPipelines(dev, pcache, 1, &gpi, 0, &pp->p);
+     if (pr != VK_SUCCESS || !pp->p) {
+       pp->key = 0, pp->p = VK_NULL_HANDLE;
++      keep_rejected(vs, "vert", pr), keep_rejected(fs, "frag", pr);
+       decline("graphics pipeline rejected (%d)", (int)pr);
+     }
+   }
+@@ -6815,7 +7483,7 @@ static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLay
+     uint64_t key;
+     struct resident *exact;
+ 
+-    if (!t->w || t->fmt >= NFMTS)
++    if (!t->w || t->fmt >= NFMTS || (!l && shared_at(t->off, (uint64_t)t->off + 1)))
+       continue;
+     // depth is sampled from the attachment it was drawn as
+     if (fmts[t->fmt].kind == 'd') {
+diff --git a/src/Tools/airjitd/vulkan/vk.h b/src/Tools/airjitd/vulkan/vk.h
+index 1439fdf0ec99..e3a3d5b1e568 100644
+--- a/src/Tools/airjitd/vulkan/vk.h
++++ b/src/Tools/airjitd/vulkan/vk.h
+@@ -83,6 +83,8 @@ void pd_vk_modified(uint32_t off, uint32_t len);
+ // enable page tracking only when pdmtl owns the SIGSEGV handler
+ void pd_vk_watch_enable(int on);
+ int pd_vk_write_fault(void *address);
++void pd_vk_deferred_set_ready(int on);
++int pd_vk_deferred_fault(void *address);
+ int pd_vk_watch_fault_info(void *address, uintptr_t *base, uintptr_t *end, size_t *page_size, unsigned *refs,
+                            unsigned *state);
+ // ranges modified through hot scratch copies are kept writable while shared buffers are page-watched
+@@ -97,6 +99,13 @@ int pd_vk_clear(const struct PDDrawTex *t, const float *value, uint32_t stencil,
+ // w x h texels from one texture's level and slice to another's on the GPU, inside both, 0 when the caller has to copy
+ int pd_vk_copy(const struct PDTexRegion *src, const struct PDTexRegion *dst, uint32_t w, uint32_t h);
+ 
++// the texture at t->off lives in memory other processes use too, rows pitch apart: its draws land there with no copy.
++// in < 0 makes the memory (out: a dma-buf fd, made: its size), else in is one and is taken over. 0 when it worked
++int pd_vk_share(const struct PDDrawTex *t, uint32_t pitch, uint64_t size, int in, int *out, uint64_t *made);
++void pd_vk_unshare(uint32_t off);
++// everything drawn or written into it so far is in the memory
++void pd_vk_share_finish(uint32_t off);
++
+ // an image the caller owns stands in for any draw attachment at bridge offset off: drawn in place
+ // (layout GENERAL before and after), never uploaded or read back. image 0 removes the binding
+ void pd_vk_external_attachment(uint32_t off, uint64_t image, uint64_t view);
+diff --git a/src/Tools/pdmtl/demo/bench.c b/src/Tools/pdmtl/demo/bench.c
+new file mode 100644
+index 000000000000..00553061f598
+--- /dev/null
++++ b/src/Tools/pdmtl/demo/bench.c
+@@ -0,0 +1,224 @@
++// bench METALLIB SPV DEMOLIB: the same kernels through pdmtl and through plain Vulkan, then full screen draws
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <vulkan/vulkan.h>
++
++#include "pdmtl.h"
++
++#define W 1920
++#define H 1080
++#define ITER 2000
++#define SMALL 2000
++#define VK(x) do { VkResult r_ = (x); if (r_) { fprintf(stderr, "%s: %d\n", #x, r_); exit(1); } } while (0)
++
++static double now(void) {
++  struct timespec t;
++  clock_gettime(CLOCK_MONOTONIC, &t);
++  return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
++}
++
++static int cmp(const void *a, const void *b) {
++  double x = *(const double *)a, y = *(const double *)b;
++  return (x > y) - (x < y);
++}
++
++static double median(double *v, int n) {
++  qsort(v, n, sizeof(*v), cmp);
++  return v[n / 2];
++}
++
++static uint32_t sum(const uint32_t *v, size_t n) {
++  uint32_t s = 0;
++  while (n--) s = s * 31 + v[n];
++  return s;
++}
++
++static VkDevice dev;
++static VkPhysicalDevice phys;
++
++static VkBuffer buffer(size_t size, void **map) {
++  VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
++  VkMemoryRequirements mr;
++  VkPhysicalDeviceMemoryProperties mp;
++  VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++  VkDeviceMemory mem;
++  VkBuffer b;
++  uint32_t want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++  VK(vkCreateBuffer(dev, &ci, 0, &b));
++  vkGetBufferMemoryRequirements(dev, b, &mr);
++  vkGetPhysicalDeviceMemoryProperties(phys, &mp);
++  while (!(mr.memoryTypeBits >> ai.memoryTypeIndex & 1) || (mp.memoryTypes[ai.memoryTypeIndex].propertyFlags & want) != want)
++    ai.memoryTypeIndex++;
++  ai.allocationSize = mr.size;
++  VK(vkAllocateMemory(dev, &ai, 0, &mem));
++  VK(vkBindBufferMemory(dev, b, mem, 0));
++  VK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, map));
++  return b;
++}
++
++static void plain_vulkan(const char *path, int runs) {
++  VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
++  VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
++  float prio = 1;
++  VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio };
++  VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi };
++  VkDescriptorSetLayoutBinding lb[2] = { { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0 },
++                                         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0 } };
++  VkDescriptorSetLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = lb };
++  VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
++  VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
++  VkInstance inst;
++  VkQueue q;
++  VkDescriptorSetLayout sl;
++  VkPipelineLayout pl;
++  VkDescriptorPool dp;
++  VkDescriptorSet ds;
++  VkShaderModule sm;
++  VkPipeline pipe[2];
++  VkCommandPool cp;
++  VkCommandBuffer cb;
++  VkFence fence;
++  VkPhysicalDeviceProperties props;
++  uint32_t n = 1, *out, *par;
++  static uint32_t code[65536];
++  double t[64];
++  FILE *f = fopen(path, "rb");
++  size_t size = f ? fread(code, 1, sizeof(code), f) : 0;
++
++  if (!size) { fprintf(stderr, "no %s\n", path); exit(1); }
++  fclose(f);
++  VK(vkCreateInstance(&ici, 0, &inst));
++  vkEnumeratePhysicalDevices(inst, &n, &phys);
++  vkGetPhysicalDeviceProperties(phys, &props);
++  printf("device: %s\n", props.deviceName);
++  VK(vkCreateDevice(phys, &di, 0, &dev));
++  vkGetDeviceQueue(dev, 0, 0, &q);
++  VkBuffer bo = buffer(W * H * 4, (void **)&out), bp = buffer(16, (void **)&par);
++  VK(vkCreateDescriptorSetLayout(dev, &li, 0, &sl));
++  VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sl };
++  VK(vkCreatePipelineLayout(dev, &pli, 0, &pl));
++  VK(vkCreateDescriptorPool(dev, &pi, 0, &dp));
++  VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &sl };
++  VK(vkAllocateDescriptorSets(dev, &dai, &ds));
++  VkDescriptorBufferInfo bi[2] = { { bo, 0, VK_WHOLE_SIZE }, { bp, 0, VK_WHOLE_SIZE } };
++  VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = bi };
++  vkUpdateDescriptorSets(dev, 1, &wr, 0, 0);
++  VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = code };
++  VK(vkCreateShaderModule(dev, &smi, 0, &sm));
++  for (int kind = 0; kind < 2; kind++) {
++    VkSpecializationMapEntry me = { 0, 0, 4 };
++    VkSpecializationInfo si = { 1, &me, 4, &kind };
++    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl,
++      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main", .pSpecializationInfo = &si } };
++    VK(vkCreateComputePipelines(dev, 0, 1, &ci, 0, &pipe[kind]));
++  }
++  VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
++  VK(vkCreateCommandPool(dev, &cpi, 0, &cp));
++  VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .commandBufferCount = 1 };
++  VK(vkAllocateCommandBuffers(dev, &cai, &cb));
++  VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++  VK(vkCreateFence(dev, &fi, 0, &fence));
++
++  uint32_t p[4] = { W, H, ITER, 1 };
++  memcpy(par, p, 16);
++  for (int kind = 0; kind < 2; kind++) {
++    memset(out, 0, W * H * 4);
++    for (int i = 0; i <= runs; i++) {
++      double a = now();
++      VkCommandBufferBeginInfo b = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++      VkSubmitInfo s = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
++      VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
++      VK(vkBeginCommandBuffer(cb, &b));
++      for (int k = 0; k < (kind ? SMALL : 1); k++) {
++        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[kind]);
++        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, 0);
++        vkCmdDispatch(cb, kind ? 1 : W / 8, kind ? 1 : H / 8, 1);
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, 0, 0, 0);
++      }
++      VK(vkEndCommandBuffer(cb));
++      VK(vkQueueSubmit(q, 1, &s, fence));
++      VK(vkWaitForFences(dev, 1, &fence, 1, ~0ull));
++      VK(vkResetFences(dev, 1, &fence));
++      if (i) t[i - 1] = now() - a;
++    }
++    if (kind) printf("vulkan small: %.2f us per dispatch, out[0] %u\n", median(t, runs) * 1e3 / SMALL, out[0]);
++    else printf("vulkan mandel: %.2f ms, sum %08x\n", median(t, runs), sum(out, W * H));
++  }
++}
++
++int main(int argc, char **argv) {
++  int cpu = getenv("AIRJITD_BACKEND") && !strcmp(getenv("AIRJITD_BACKEND"), "cpu"), runs = cpu ? 3 : 7, small = cpu ? 200 : SMALL;
++  double t[64];
++  struct pdmtl_lib *lib, *demo;
++
++  setvbuf(stdout, 0, _IOLBF, 0);
++  if (argc < 4 || pdmtl_init(0)) return 2;
++  if (!cpu) plain_vulkan(argv[2], runs);
++  pdmtl_resident(1);
++  if (!(lib = pdmtl_lib_load(argv[1])) || !(demo = pdmtl_lib_load(argv[3]))) return 3;
++  struct pdmtl_fn *mandel = pdmtl_fn_get(lib, "mandel"), *add = pdmtl_fn_get(lib, "add");
++  uint32_t p[4] = { W, H, ITER, 1 };
++  struct pdmtl_buf b[2] = { pdmtl_new_buffer(0, W * H * 4), pdmtl_new_buffer(p, 16) };
++  uint64_t g[3] = { W, H, 1 }, one[3] = { 8, 8, 1 };
++  int rc = 0;
++
++  for (int i = 0; i <= runs; i++) {
++    double a = now();
++    rc |= pdmtl_dispatch_threads(mandel, b, 2, g, one);
++    pdmtl_finish();
++    pdmtl_sync(b[0].off, b[0].size);
++    if (i) t[i - 1] = now() - a;
++  }
++  printf("metal mandel: %.2f ms, sum %08x, rc %d, on %s\n", median(t, runs), sum(b[0].contents, W * H), rc, pdmtl_last_on_vulkan() ? "gpu" : "cpu");
++  struct pdmtl_buf s[2] = { pdmtl_new_buffer(0, 4096), b[1] };
++  memset(s[0].contents, 0, 4096);
++  for (int i = 0; i <= runs; i++) {
++    double a = now();
++    for (int k = 0; k < small; k++) rc |= pdmtl_dispatch_threads(add, s, 2, one, one);
++    pdmtl_finish();
++    pdmtl_sync(s[0].off, s[0].size);
++    if (i) t[i - 1] = now() - a;
++  }
++  printf("metal small: %.2f us per dispatch, out[0] %u, rc %d\n", median(t, runs) * 1e3 / small, *(uint32_t *)s[0].contents, rc);
++
++  // each kernel reads what the one before wrote: x += 1, then y += x, the whole buffer and a piece of it
++  struct pdmtl_buf y = pdmtl_new_buffer(0, 4096), half = { (char *)s[0].contents + 1024, s[0].off + 1024, 1024 };
++  struct pdmtl_buf add_half[2] = { half, b[1] }, chain[2] = { y, s[0] }, chain_half[2] = { y, half };
++  uint32_t want = 0;
++  memset(s[0].contents, 0, 4096), memset(y.contents, 0, 4096);
++  for (uint32_t k = 1; k <= 100; k++) {
++    rc |= pdmtl_dispatch_threads(add, s, 2, one, one) | pdmtl_dispatch_threads(pdmtl_fn_get(lib, "copy"), chain, 2, one, one);
++    rc |= pdmtl_dispatch_threads(add, add_half, 2, one, one) | pdmtl_dispatch_threads(pdmtl_fn_get(lib, "copy"), chain_half, 2, one, one);
++    want += 2 * k;
++    if (k == 50) {
++      // the CPU writes between two command buffers
++      pdmtl_finish();
++      pdmtl_sync(s[0].off, 4096);
++      ((uint32_t *)s[0].contents)[0] += 7;
++    }
++    if (k > 50) want += 7;
++  }
++  pdmtl_finish();
++  pdmtl_sync_all();
++  printf("metal chain: %s (%u, expected %u), x[0] %u, half[0] %u\n", *(uint32_t *)y.contents == want ? "ok" : "WRONG", *(uint32_t *)y.contents, want,
++         *(uint32_t *)s[0].contents, *(uint32_t *)half.contents);
++
++  struct { float time, aspect, mouse[2]; } u = { 1, 16.f / 9, { 0, 0 } };
++  struct pdmtl_buf ub = pdmtl_new_buffer(&u, sizeof(u));
++  struct pdmtl_tex tex = pdmtl_new_texture(W, H, 0);
++  struct pdmtl_draw_desc bg = { pdmtl_fn_get(demo, "v_bg"), pdmtl_fn_get(demo, "f_plasma"), 4, 4, 0, 0, &ub, 0, 1, 0 };
++  struct pdmtl_draw_desc st = { pdmtl_fn_get(demo, "v_star"), pdmtl_fn_get(demo, "f_star"), 3, 30, 3, &ub, 0, 1, 0, 1 };
++  int draws = cpu ? 5 : 100;
++  for (int i = 0; i <= runs; i++) {
++    double a = now();
++    for (int k = 0; k < draws; k++) rc |= pdmtl_draw_ex(&bg, &tex) | pdmtl_draw_ex(&st, &tex);
++    pdmtl_finish();
++    pdmtl_sync(tex.off, tex.bpr * tex.h);
++    if (i) t[i - 1] = now() - a;
++  }
++  printf("metal draw: %.2f ms per 1080p frame of 2 draws, rc %d, on %s, sum %08x\n", median(t, runs) / draws, rc, pdmtl_last_on_vulkan() ? "gpu" : "cpu", sum(tex.contents, W * H));
++  return rc != 0;
++}
+diff --git a/src/Tools/pdmtl/demo/bench.comp b/src/Tools/pdmtl/demo/bench.comp
+new file mode 100644
+index 000000000000..2d26dcb46e9a
+--- /dev/null
++++ b/src/Tools/pdmtl/demo/bench.comp
+@@ -0,0 +1,17 @@
++#version 450
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(std430, binding = 0) buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer P { uvec4 p; };
++layout(constant_id = 0) const int KIND = 0;
++void main() {
++  uvec2 id = gl_GlobalInvocationID.xy;
++  if (KIND == 1) { o[id.y * 8 + id.x] += p.w; return; }
++  if (id.x >= p.x || id.y >= p.y) return;
++  vec2 c = vec2(float(id.x) / float(p.x) * 3.0 - 2.0, float(id.y) / float(p.y) * 2.0 - 1.0), z = c;
++  uint n = 0;
++  while (n < p.z && dot(z, z) < 4.0) {
++    z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
++    n++;
++  }
++  o[id.y * p.x + id.x] = n;
++}
+diff --git a/src/Tools/pdmtl/demo/bench.metal b/src/Tools/pdmtl/demo/bench.metal
+new file mode 100644
+index 000000000000..f84defb07270
+--- /dev/null
++++ b/src/Tools/pdmtl/demo/bench.metal
+@@ -0,0 +1,21 @@
++#include <metal_stdlib>
++using namespace metal;
++
++kernel void mandel(device uint *out [[buffer(0)]], constant uint4 &p [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
++  float2 c = float2(float(id.x) / float(p.x) * 3.0f - 2.0f, float(id.y) / float(p.y) * 2.0f - 1.0f), z = c;
++  uint n = 0;
++  while (n < p.z && dot(z, z) < 4.0f) {
++    z = float2(z.x * z.x - z.y * z.y, 2.0f * z.x * z.y) + c;
++    n++;
++  }
++  out[id.y * p.x + id.x] = n;
++}
++
++kernel void add(device uint *out [[buffer(0)]], constant uint4 &p [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
++  out[id.y * 8 + id.x] += p.w;
++}
++
++kernel void copy(device uint *out [[buffer(0)]], const device uint *in [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
++  uint i = id.y * 8 + id.x;
++  out[i] += in[i];
++}
+diff --git a/src/Tools/pdmtl/indium-pd/command.cpp b/src/Tools/pdmtl/indium-pd/command.cpp
+index 05039f12adbd..2e51c0d20b61 100644
+--- a/src/Tools/pdmtl/indium-pd/command.cpp
++++ b/src/Tools/pdmtl/indium-pd/command.cpp
+@@ -880,6 +880,8 @@ namespace IndiumPD {
+ 				if (_tex[i] && _tex[i]->describe(high ? &r.ext.texHigh[h] : &r.tex[i])) {
+ 					_tex[i]->layout(high ? &r.ext.texLayoutHigh[h] : &r.ext.texLayout[i]);
+ 					cb->keepResource(_tex[i]);
++					if (static_cast<uint64_t>(_tex[i]->usage()) & static_cast<uint64_t>(Indium::TextureUsage::ShaderWrite))
++						cb->noteSurfaceWrite(_tex[i]);
+ 				}
+ 			}
+ 			memcpy(r.samp, _samp, sizeof(r.samp));
+@@ -1230,7 +1232,10 @@ namespace IndiumPD {
+ 			return;
+ 		_surfacesStale = false;
+ 		for (auto &t: _surfaceWrites) {
+-			if (auto link = t->surfaceLink(); link && link->push) {
++			if (auto link = t->surfaceLink(); link && t->shared()) {
++				pdmtl_share_finish(t->offset());
++				link->push(nullptr, 0);
++			} else if (link && link->push) {
+ 				pdmtl_sync(t->offset(), t->totalBytes());
+ 				link->push(t->bytes(), t->bytesPerRow());
+ 			}
+diff --git a/src/Tools/pdmtl/indium-pd/device.cpp b/src/Tools/pdmtl/indium-pd/device.cpp
+index 81b3a5bc3f0d..2be49475f0a1 100644
+--- a/src/Tools/pdmtl/indium-pd/device.cpp
++++ b/src/Tools/pdmtl/indium-pd/device.cpp
+@@ -302,14 +302,14 @@ namespace IndiumPD {
+ 		return n ? n : 1;
+ 	}
+ 
+-	// levels one after another with tight rows, each slice a whole chain (a 3D level holds its depth slices)
+-	size_t Texture::plan(const Indium::TextureDescriptor &desc) {
++	size_t Texture::plan(const Indium::TextureDescriptor &desc, size_t rowBytes, size_t imageBytes) {
+ 		size_t off = 0;
+ 		bool three = desc.textureType == Indium::TextureType::e3D;
+ 
+ 		_levels = desc.mipmapLevelCount ? (desc.mipmapLevelCount < PD_TEX_LEVELS ? desc.mipmapLevelCount : PD_TEX_LEVELS) : 1;
+ 		switch (desc.textureType) {
+-		case Indium::TextureType::e2DArray: case Indium::TextureType::e2DMultisampleArray: _slices = desc.arrayLength; break;
++		case Indium::TextureType::e1DArray: case Indium::TextureType::e2DArray:
++		case Indium::TextureType::e2DMultisampleArray: _slices = desc.arrayLength; break;
+ 		case Indium::TextureType::eCube: _slices = 6; break;
+ 		case Indium::TextureType::eCubeArray: _slices = 6 * desc.arrayLength; break;
+ 		case Indium::TextureType::e3D: _slices = desc.depth; break;
+@@ -317,19 +317,28 @@ namespace IndiumPD {
+ 		}
+ 		if (!_slices)
+ 			_slices = 1;
++		size_t bpr0 = rowBytes ? rowBytes : formatRowBytes(desc.pixelFormat, desc.width);
++		if ((rowBytes || imageBytes) && _levels == 1) {
++			size_t sliceMin = bpr0 * formatRows(desc.pixelFormat, desc.height);
++			size_t bpi = imageBytes >= sliceMin ? imageBytes : sliceMin;
++			_levelOff[0] = 0;
++			_bpr = bpr0;
++			_sliceBytes = (three && !imageBytes) ? 0 : bpi;
++			return bpi * _slices;
++		}
+ 		for (size_t k = 0; k < _levels; k++) {
++			size_t rb = k ? formatRowBytes(desc.pixelFormat, mipDim(desc.width, k)) : bpr0;
+ 			_levelOff[k] = (uint32_t)off;
+-			off += formatRowBytes(desc.pixelFormat, mipDim(desc.width, k)) * formatRows(desc.pixelFormat, mipDim(desc.height, k)) *
+-			       (three ? mipDim(_slices, k) : 1);
++			off += rb * formatRows(desc.pixelFormat, mipDim(desc.height, k)) * (three ? mipDim(_slices, k) : 1);
+ 			off = (off + 15) & ~(size_t)15;
+ 		}
+-		_sliceBytes = three ? 0 : (off + 255) & ~(size_t)255;
+-		_bpr = formatRowBytes(desc.pixelFormat, desc.width);
++		_sliceBytes = three ? 0 : (imageBytes >= off ? imageBytes : (off + 255) & ~(size_t)255);
++		_bpr = bpr0;
+ 		return three ? off : _sliceBytes * _slices;
+ 	}
+ 
+-	size_t Texture::storageSize(const Indium::TextureDescriptor &desc) {
+-		Texture t(nullptr, desc, 0, nullptr, false);
++	size_t Texture::storageSize(const Indium::TextureDescriptor &desc, size_t rowBytes, size_t imageBytes) {
++		Texture t(nullptr, desc, 0, nullptr, false, rowBytes, imageBytes);
+ 
+ 		return t._total;
+ 	}
+@@ -348,9 +357,9 @@ namespace IndiumPD {
+ 	}
+ 
+ 	Texture::Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &desc, uint32_t off, std::shared_ptr<void> backing,
+-	                 bool cpuWritten): _device(device), _desc(desc), _off(off), _owned(false), _backing(std::move(backing)),
+-	                 _cpuWritten(cpuWritten) {
+-		_total = plan(desc);
++	                 bool cpuWritten, size_t rowBytes, size_t imageBytes): _device(device), _desc(desc), _off(off), _owned(false),
++	                 _backing(std::move(backing)), _cpuWritten(cpuWritten) {
++		_total = plan(desc, rowBytes, imageBytes);
+ 		if (device)
+ 			pdmtl_dirty(_off, (uint32_t)_total);
+ 	}
+@@ -368,6 +377,8 @@ namespace IndiumPD {
+ 	}
+ 
+ 	Texture::~Texture() {
++		if (_shared)
++			pdmtl_unshare(_off);
+ 		if (_owned) {
+ 			pdmtl_dirty(_off, (uint32_t)_total);
+ 			heap.free(_off);
+@@ -383,11 +394,12 @@ namespace IndiumPD {
+ 		return pdmtl_arena() + _off;
+ 	}
+ 
+-	// multisample textures hold one sample here: drawn into like a 2D texture and resolved by copying
++	// multisample textures hold one sample here: drawn into like a 2D texture and resolved by copying. The slices of a
++	// 1D array are 2D slices of one row
+ 	static Indium::TextureType storageType(Indium::TextureType ty) {
+ 		if (ty == Indium::TextureType::e2DMultisample)
+ 			return Indium::TextureType::e2D;
+-		if (ty == Indium::TextureType::e2DMultisampleArray)
++		if (ty == Indium::TextureType::e2DMultisampleArray || ty == Indium::TextureType::e1DArray)
+ 			return Indium::TextureType::e2DArray;
+ 		return ty;
+ 	}
+@@ -396,7 +408,7 @@ namespace IndiumPD {
+ 	void Texture::pullSurface() const {
+ 		if (_parent)
+ 			_parent->pullSurface();
+-		else if (_link && _link->pull && _link->pull(bytes(), _bpr))
++		else if (_link && !_shared && _link->pull && _link->pull(bytes(), _bpr))
+ 			pdmtl_dirty(_off, (uint32_t)_total);
+ 	}
+ 
+@@ -444,8 +456,10 @@ namespace IndiumPD {
+ 	}
+ 
+ 	uint8_t *Texture::levelBytes(size_t level, size_t slice) const {
+-		if (_desc.textureType == Indium::TextureType::e3D)
+-			return bytes() + _levelOff[level] + slice * levelBytesPerRow(level) * formatRows(_desc.pixelFormat, mipDim(_desc.height, level));
++		if (_desc.textureType == Indium::TextureType::e3D) {
++			size_t stride = (!level && _sliceBytes) ? _sliceBytes : levelBytesPerRow(level) * formatRows(_desc.pixelFormat, mipDim(_desc.height, level));
++			return bytes() + _levelOff[level] + slice * stride;
++		}
+ 		return bytes() + slice * _sliceBytes + _levelOff[level];
+ 	}
+ 
+@@ -457,7 +471,7 @@ namespace IndiumPD {
+ 		_desc.mipmapLevelCount = levelCount;
+ 		_levels = levelCount, _slices = sliceCount, _sliceBytes = parent->_sliceBytes;
+ 		switch (type) {
+-		case Indium::TextureType::e2DArray: _desc.arrayLength = sliceCount; break;
++		case Indium::TextureType::e1DArray: case Indium::TextureType::e2DArray: _desc.arrayLength = sliceCount; break;
+ 		case Indium::TextureType::eCubeArray: _desc.arrayLength = sliceCount / 6; break;
+ 		case Indium::TextureType::e3D:
+ 			// from level0 on, a 3D level's depth is its slices
+@@ -529,6 +543,10 @@ namespace IndiumPD {
+ 			}
+ 		}
+ 		pdmtl_dirty(_off, (uint32_t)_total);
++		if (auto owner = surfaceOwner(); owner && owner->shared()) {
++			pdmtl_share_finish(owner->offset());
++			owner->surfaceLink()->push(nullptr, 0);
++		}
+ 		if (getenv("PD_INDIUM_TRACE")) {
+ 			static int shown;
+ 
+@@ -954,13 +972,14 @@ namespace IndiumPD {
+ 	}
+ 
+ 	std::shared_ptr<Indium::Texture> newBufferTexture(std::shared_ptr<Indium::Buffer> buffer, size_t offset,
+-	                                                  const Indium::TextureDescriptor &descriptor) {
++	                                                  const Indium::TextureDescriptor &descriptor,
++	                                                  size_t bytesPerRow, size_t bytesPerImage) {
+ 		auto b = std::dynamic_pointer_cast<Buffer>(buffer);
+ 
+ 		if (!b)
+ 			return nullptr;
+ 		return std::make_shared<Texture>(std::dynamic_pointer_cast<Device>(b->device()), descriptor, b->offset() + (uint32_t)offset,
+-		                                 b, true);
++		                                 b, true, bytesPerRow, bytesPerImage);
+ 	}
+ 
+ 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link) {
+@@ -973,8 +992,30 @@ namespace IndiumPD {
+ 		return true;
+ 	}
+ 
+-	size_t textureStorageSize(const Indium::TextureDescriptor &descriptor) {
+-		return Texture::storageSize(descriptor);
++	bool shareSurface(std::shared_ptr<Indium::Texture> texture, size_t bytesPerRow, uint64_t size, int in, int *out, uint64_t *made) {
++		auto t = std::dynamic_pointer_cast<Texture>(texture);
++		struct PDDrawTex d = {};
++
++		if (!t || !t->surfaceLink() || t->textureType() != Indium::TextureType::e2D || !t->describe(&d) ||
++		    pdmtl_share(&d, (uint32_t)bytesPerRow, size, in, out, made))
++			return false;
++		t->setShared(true);
++		return true;
++	}
++
++	void unshareSurface(std::shared_ptr<Indium::Texture> texture) {
++		auto t = std::dynamic_pointer_cast<Texture>(texture);
++
++		pdmtl_unshare(t->offset());
++		t->setShared(false);
++	}
++
++	size_t textureStorageSize(const Indium::TextureDescriptor &descriptor, size_t bytesPerRow, size_t bytesPerImage) {
++		return Texture::storageSize(descriptor, bytesPerRow, bytesPerImage);
++	}
++
++	size_t formatElementBytes(Indium::PixelFormat format) {
++		return formatBytes(format);
+ 	}
+ 
+ 	size_t tightRowBytes(Indium::PixelFormat format, size_t width) {
+diff --git a/src/Tools/pdmtl/indium-pd/include/indium/pd-sync.hpp b/src/Tools/pdmtl/indium-pd/include/indium/pd-sync.hpp
+index be957e312b78..739384afc6b0 100644
+--- a/src/Tools/pdmtl/indium-pd/include/indium/pd-sync.hpp
++++ b/src/Tools/pdmtl/indium-pd/include/indium/pd-sync.hpp
+@@ -28,10 +28,11 @@ namespace IndiumPD {
+ 	                                                size_t length);
+ 	std::shared_ptr<Indium::Texture> newPlacedTexture(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
+ 	                                                  const Indium::TextureDescriptor &descriptor);
+-	// a texture over a buffer's bytes, rows have to be the format's tight rows
+ 	std::shared_ptr<Indium::Texture> newBufferTexture(std::shared_ptr<Indium::Buffer> buffer, size_t offset,
+-	                                                  const Indium::TextureDescriptor &descriptor);
+-	size_t textureStorageSize(const Indium::TextureDescriptor &descriptor);
++	                                                  const Indium::TextureDescriptor &descriptor,
++	                                                  size_t bytesPerRow = 0, size_t bytesPerImage = 0);
++	size_t textureStorageSize(const Indium::TextureDescriptor &descriptor, size_t bytesPerRow = 0, size_t bytesPerImage = 0);
++	size_t formatElementBytes(Indium::PixelFormat format);
+ 
+ 	// a texture whose bytes follow memory outside the arena, an IOSurface: pull copies it in before the texture is
+ 	// used and says whether it did, push copies the texture out after a command buffer rendered into it, begin is
+@@ -43,6 +44,10 @@ namespace IndiumPD {
+ 		std::function<void()> end;
+ 	};
+ 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link);
++	// draws of a linked texture land in the surface itself: no pull, and push gets no bytes. in is a dma-buf fd of the
++	// surface's memory (taken over), or -1 to make memory of at least size bytes, whose fd and size come back
++	bool shareSurface(std::shared_ptr<Indium::Texture> texture, size_t bytesPerRow, uint64_t size, int in, int *out, uint64_t *made);
++	void unshareSurface(std::shared_ptr<Indium::Texture> texture);
+ 	size_t tightRowBytes(Indium::PixelFormat format, size_t width);
+ 
+ 	// function constants: what a function declares (MSL type name) and a library function with values set
+diff --git a/src/Tools/pdmtl/indium-pd/pd.hpp b/src/Tools/pdmtl/indium-pd/pd.hpp
+index 8dff50fb9afa..24b7773191e2 100644
+--- a/src/Tools/pdmtl/indium-pd/pd.hpp
++++ b/src/Tools/pdmtl/indium-pd/pd.hpp
+@@ -91,9 +91,8 @@ namespace IndiumPD {
+ 		// a placed texture at arena offset off, inside memory that backing keeps (a heap or a buffer), one over a
+ 		// buffer the CPU writes is uploaded again each time it is used
+ 		Texture(std::shared_ptr<Device> device, const Indium::TextureDescriptor &desc, uint32_t off, std::shared_ptr<void> backing,
+-		        bool cpuWritten);
+-		// the arena bytes a texture of desc takes
+-		static size_t storageSize(const Indium::TextureDescriptor &desc);
++		        bool cpuWritten, size_t rowBytes = 0, size_t imageBytes = 0);
++		static size_t storageSize(const Indium::TextureDescriptor &desc, size_t rowBytes = 0, size_t imageBytes = 0);
+ 		// a pdmtl drawable's texture: the arena range the CPU path draws into
+ 		Texture(std::shared_ptr<Device> device, struct pdmtl_drawable *drawable);
+ 		// a view: the parent's bytes as another format of the same size, type, or range of levels and slices
+@@ -135,7 +134,7 @@ namespace IndiumPD {
+ 		uint8_t *levelBytes(size_t level, size_t slice) const;
+ 		size_t levelBytesPerRow(size_t level) const;
+ 		size_t levels() const { return _levels; }
+-		// every byte it holds in the arena
++		Indium::TextureUsage usage() const { return _desc.usage; }
+ 		uint32_t offset() const { return _off; }
+ 		uint32_t totalBytes() const { return (uint32_t)_total; }
+ 		struct pdmtl_drawable *drawable() const { return _drawable; }
+@@ -145,11 +144,14 @@ namespace IndiumPD {
+ 		std::shared_ptr<SurfaceLink> surfaceLink() const { return _link; }
+ 		std::shared_ptr<Texture> surfaceOwner();
+ 		void setSurfaceLink(std::shared_ptr<SurfaceLink> link) { _link = std::move(link); }
++		bool shared() const { return _shared; }
++		void setShared(bool shared) { _shared = shared; }
+ 		// its name in argument buffers, 0 until one takes it
+ 		uint64_t argumentId = 0;
+ 
+ 	private:
+ 		std::shared_ptr<SurfaceLink> _link;
++		bool _shared = false;
+ 		std::weak_ptr<Device> _device;
+ 		Indium::TextureDescriptor _desc;
+ 		uint32_t _off = 0;
+@@ -160,7 +162,7 @@ namespace IndiumPD {
+ 		std::shared_ptr<Texture> _parent; // a view keeps the bytes it shows alive
+ 		std::shared_ptr<void> _backing;
+ 		bool _cpuWritten = false;
+-		size_t plan(const Indium::TextureDescriptor &desc);
++		size_t plan(const Indium::TextureDescriptor &desc, size_t rowBytes = 0, size_t imageBytes = 0);
+ 		size_t _levels = 1, _slices = 1, _sliceBytes = 0, _total = 0;
+ 		uint32_t _levelOff[PD_TEX_LEVELS] = {};
+ 	};
+diff --git a/src/Tools/pdmtl/objc/MetalExtras.mm b/src/Tools/pdmtl/objc/MetalExtras.mm
+index a3741d5c864e..3b8e27bddbe4 100644
+--- a/src/Tools/pdmtl/objc/MetalExtras.mm
++++ b/src/Tools/pdmtl/objc/MetalExtras.mm
+@@ -5,6 +5,7 @@
+ #import <Metal/MTLFunctionConstantValues.h>
+ #import <Metal/MTLCommandBufferInternal.h>
+ #import <Metal/MTLCommandQueueInternal.h>
++#import <Metal/MTLLibraryInternal.h>
+ #import <Metal/MTLComputeCommandEncoderInternal.h>
+ #import <Metal/MTLRenderCommandEncoderInternal.h>
+ 
+@@ -736,6 +737,12 @@ PD_RANGES(MTLComputeCommandEncoderInternal, )
+ 
+ // dispatches run one after another, in a concurrent encoder too, so each already sees what the one before wrote
+ @implementation MTLComputeCommandEncoderInternal (PDBarriers)
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
++  Ivar iv = class_getInstanceVariable([MTLComputeCommandEncoderInternal class], "_encoder");
++  if (!iv) return;
++  auto &enc = *(std::shared_ptr<Indium::ComputeCommandEncoder> *)((char *)self + ivar_getOffset(iv));
++  if (enc) enc->setImageblockSize(width, height);
++}
+ - (void)useHeaps:(const id *)heaps count:(NSUInteger)count {
+   (void)heaps, (void)count;
+ }
+@@ -992,7 +999,18 @@ extern "C" int pd_vk_enabled(void) __attribute__((weak_import));
+ // the library error a missing file gives
+ @implementation MTLDeviceInternal (PDLibraryFile)
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+-  return [self newLibraryWithURL:[NSURL fileURLWithPath:path] error:error];
++  if (error) *error = nil;
++  // mapped: macOS's own libraries carry a hundred megabytes for other drivers
++  NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error];
++  if (!data) return nil;
++  auto library = self.device->newLibrary(data.bytes, data.length);
++  if (library) return [[MTLLibraryInternal alloc] initWithLibrary:library device:self];
++  if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:1 userInfo:@{ NSLocalizedDescriptionKey : @"not a Metal library" }];
++  return nil;
++}
++- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
++  if (error) *error = nil;
++  return [self newLibraryWithFile:url.path error:error];
+ }
+ @end
+ 
+@@ -1002,6 +1020,7 @@ extern "C" int pd_vk_enabled(void) __attribute__((weak_import));
+                                                            options:(MTLPipelineOption)options
+                                                         reflection:(id *)reflection
+                                                              error:(NSError **)error {
++  if (error) *error = nil;
+   (void)options;
+   if (reflection) *reflection = nil;
+   return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+@@ -1106,6 +1125,7 @@ static id pdDefaultCaptureScope;
+   return NO;
+ }
+ - (BOOL)startCaptureWithDescriptor:(MTLCaptureDescriptor *)descriptor error:(NSError **)error {
++  if (error) *error = nil;
+   (void)descriptor;
+   if (error) *error = [NSError errorWithDomain:@"MTLCaptureErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"capture is not supported"}];
+   return NO;
+@@ -1301,27 +1321,44 @@ static NSUInteger pdAlignUp(NSUInteger n, NSUInteger a) {
+ }
+ @end
+ 
+-// a texture over a buffer's bytes (linear images), its rows have to be the tight rows the executor reads. A texture
+-// buffer is one row, whatever row pitch the caller passes
+ @implementation MTLBufferInternal (PDTextures)
+-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+-                               bytesPerRow:(NSUInteger)bytesPerRow {
++- (id<MTLTexture>)pd_newBufferTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
++                                        bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
++  if (!descriptor) return nil;
+   Indium::TextureDescriptor d = [descriptor asIndiumDescriptor];
++  size_t tight = IndiumPD::tightRowBytes(d.pixelFormat, d.width);
++  size_t bpp = IndiumPD::formatElementBytes(d.pixelFormat);
++  if (!tight || !bpp) return nil;
+   if (descriptor.textureType == MTLTextureTypeTextureBuffer)
+-    d.height = 1, d.depth = 1, bytesPerRow = IndiumPD::tightRowBytes(d.pixelFormat, d.width);
+-  if (bytesPerRow != IndiumPD::tightRowBytes(d.pixelFormat, d.width)) {
+-    NSLog(@"Metal: a texture over a buffer needs %zu-byte rows, not %lu", IndiumPD::tightRowBytes(d.pixelFormat, d.width),
+-          (unsigned long)bytesPerRow);
++    d.height = 1, d.depth = 1, bytesPerRow = tight, bytesPerImage = 0;
++  if (!bytesPerRow) bytesPerRow = tight;
++  if (bytesPerRow < tight || (bytesPerRow % bpp) != 0) {
++    NSLog(@"Metal: a texture over a buffer needs rows >= %zu aligned to %zu, not %lu", tight, bpp, (unsigned long)bytesPerRow);
+     return nil;
+   }
+-  // a texture buffer's bytes are its row, the storage size rounds a slice up
+-  size_t need = descriptor.textureType == MTLTextureTypeTextureBuffer ? bytesPerRow : IndiumPD::textureStorageSize(d);
+-  if (offset + need > self.length) return nil;
+-  MTLTextureInternal *t = [[MTLTextureInternal alloc] initWithTexture:IndiumPD::newBufferTexture(self.buffer, offset, d)
+-                                                               device:self.device resourceOptions:descriptor.resourceOptions];
++  size_t need = descriptor.textureType == MTLTextureTypeTextureBuffer
++                    ? bytesPerRow
++                    : IndiumPD::textureStorageSize(d, bytesPerRow, bytesPerImage);
++  if (offset > self.length || need > self.length - offset) return nil;
++  MTLTextureInternal *t =
++      [[MTLTextureInternal alloc] initWithTexture:IndiumPD::newBufferTexture(self.buffer, offset, d, bytesPerRow, bytesPerImage)
++                                           device:self.device
++                                  resourceOptions:descriptor.resourceOptions];
+   [t setBuffer:self offset:offset bytesPerRow:bytesPerRow];
+   return t;
+ }
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
++                               bytesPerRow:(NSUInteger)bytesPerRow {
++  return [self pd_newBufferTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
++}
++- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
++                                     bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
++  return [self pd_newBufferTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
++}
++- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
++                                    bytesPerRow:(NSUInteger)bytesPerRow {
++  return [self pd_newBufferTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
++}
+ - (id)heap {
+   return objc_getAssociatedObject(self, &pdHeapKey);
+ }
+@@ -1384,9 +1421,11 @@ static NSUInteger pdAlignUp(NSUInteger n, NSUInteger a) {
+ @end
+ 
+ // IOSurface-backed textures: the arena copy is refreshed when the surface seed moves and written back after a GPU write
++#include <IOKit/IOKitLib.h>
+ #include <chrono>
+ #include <condition_variable>
+ #include <dlfcn.h>
++#include <unistd.h>
+ #include <mutex>
+ #include <unordered_map>
+ 
+@@ -1404,6 +1443,7 @@ typedef struct PDSurfaceFns {
+   void *(*planeBase)(void *, size_t);
+   size_t (*planeBpr)(void *, size_t);
+   size_t (*planeHeight)(void *, size_t);
++  size_t (*allocSize)(void *);
+ } PDSurfaceFns;
+ 
+ static const PDSurfaceFns *pdSurfaceFns(void) {
+@@ -1426,6 +1466,7 @@ static const PDSurfaceFns *pdSurfaceFns(void) {
+     f.planeBase = (void *(*)(void *, size_t))dlsym(h, "IOSurfaceGetBaseAddressOfPlane");
+     f.planeBpr = (size_t (*)(void *, size_t))dlsym(h, "IOSurfaceGetBytesPerRowOfPlane");
+     f.planeHeight = (size_t (*)(void *, size_t))dlsym(h, "IOSurfaceGetHeightOfPlane");
++    f.allocSize = (size_t (*)(void *))dlsym(h, "IOSurfaceGetAllocSize");
+     ok = f.retain && f.release && f.lock && f.unlock && f.seed && f.surfaceID && f.planeCount && f.base && f.bpr && f.height &&
+          f.planeBase && f.planeBpr && f.planeHeight;
+   });
+@@ -1480,6 +1521,73 @@ struct PDSurfaceState {
+ };
+ }
+ 
++// PDIOSurface's own call: the GPU memory behind a surface, {id} -> {token, size}, or {id, token} to put it there
++static io_connect_t surfaceConnection(void) {
++  static io_connect_t connection;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    io_service_t root = IOServiceGetMatchingService(0, IOServiceMatching("IOSurfaceRoot"));
++    if (root) {
++      IOServiceOpen(root, mach_task_self(), 0, &connection);
++      IOObjectRelease(root);
++    }
++  });
++  return connection;
++}
++
++static bool sharedMemory(uint32_t surfaceID, uint64_t put, uint64_t out[2]) {
++  io_connect_t connection = surfaceConnection();
++  uint64_t in[2] = { surfaceID, put };
++  uint32_t n = 2;
++  return connection && !IOConnectCallScalarMethod(connection, 0x5044, in, put ? 2 : 1, out, &n);
++}
++
++// the display waits for work that is still writing a surface it was given
++static void tellWriting(uint32_t surfaceID, bool begin) {
++  uint64_t in[2] = { surfaceID, begin };
++  if (io_connect_t connection = surfaceConnection()) IOConnectCallScalarMethod(connection, 0x5045, in, 2, NULL, NULL);
++}
++
++// what libdrm-virtgpu's dma-buf descriptors hold (pd_virtgpu_drm.c)
++struct PDPrimeToken {
++  uint32_t magic, pad;
++  uint64_t token, size;
++};
++static const uint32_t pdPrimeMagic = 0x47565044;
++
++static int primeDescriptor(uint64_t token, uint64_t size) {
++  PDPrimeToken t = { pdPrimeMagic, 0, token, size };
++  char path[] = "/tmp/pdmtl.XXXXXX";
++  int fd = mkstemp(path);
++  if (fd < 0) return -1;
++  unlink(path);
++  if (write(fd, &t, sizeof(t)) == sizeof(t) && !ftruncate(fd, (off_t)size)) return fd;
++  close(fd);
++  return -1;
++}
++
++// draws land in the surface when its memory can be the GPU's, else the texture stays a copy
++static void shareMemory(std::shared_ptr<Indium::Texture> texture, const PDSurfaceFns *f, void *surface, size_t allocSize) {
++  uint32_t surfaceID = f->surfaceID(surface);
++  uint64_t have[2] = {}, made = 0;
++  int fd = -1;
++  if (f->planeCount(surface) > 1 || !allocSize || !sharedMemory(surfaceID, 0, have)) return;
++  for (int tries = 0; tries < 2; tries++) {
++    if (have[0]) {
++      if ((fd = primeDescriptor(have[0], have[1])) >= 0) IndiumPD::shareSurface(texture, f->bpr(surface), have[1], fd, NULL, NULL);
++      return;
++    }
++    if (!IndiumPD::shareSurface(texture, f->bpr(surface), allocSize, -1, &fd, &made)) return;
++    PDPrimeToken t = {};
++    bool put = pread(fd, &t, sizeof(t), 0) == sizeof(t) && t.magic == pdPrimeMagic && sharedMemory(surfaceID, t.token, have);
++    close(fd);
++    if (put) return;
++    // another process was first, or there is no such driver
++    IndiumPD::unshareSurface(texture);
++    if (!sharedMemory(surfaceID, 0, have) || !have[0]) return;
++  }
++}
++
+ // QuartzCore is found at run time, a program that shows no layers has not loaded it
+ @interface NSObject (PDSurfacesWritten)
+ + (void)_surfacesWritten;
+@@ -1517,19 +1625,23 @@ static void tellLayers(void) {
+   };
+   link->begin = [state] {
+     std::lock_guard<std::mutex> lock(pdSurfaceWritesLock);
+-    pdSurfaceWrites[state->f->surfaceID(state->surface)]++;
++    uint32_t surfaceID = state->f->surfaceID(state->surface);
++    if (pdSurfaceWrites[surfaceID]++ == 0) tellWriting(surfaceID, true);
+   };
+   link->end = [state] {
+     {
+       std::lock_guard<std::mutex> lock(pdSurfaceWritesLock);
+       auto it = pdSurfaceWrites.find(state->f->surfaceID(state->surface));
+-      if (it != pdSurfaceWrites.end() && --it->second <= 0) pdSurfaceWrites.erase(it);
++      if (it != pdSurfaceWrites.end() && --it->second <= 0) {
++        tellWriting(it->first, false);
++        pdSurfaceWrites.erase(it);
++      }
+     }
+     pdSurfaceWritten.notify_all();
+   };
+   link->push = [state](const uint8_t *bytes, size_t bpr) {
+     state->f->lock(state->surface, 0, NULL);
+-    state->copy(const_cast<uint8_t *>(bytes), bpr, false);
++    if (bytes) state->copy(const_cast<uint8_t *>(bytes), bpr, false);
+     uint32_t seed = 0;
+     state->f->unlock(state->surface, 0, &seed);
+     state->seen = seed;
+@@ -1539,6 +1651,8 @@ static void tellLayers(void) {
+     return nil;
+   }
+ 
++  shareMemory(t.texture, f, iosurface, f->allocSize ? f->allocSize(iosurface) : 0);
++
+   PDSurfaceHolder *holder = [PDSurfaceHolder new];
+   holder->_surface = f->retain(iosurface), holder->_plane = plane;
+   objc_setAssociatedObject(t, &pdSurfaceKey, holder, OBJC_ASSOCIATION_RETAIN);
+@@ -1615,6 +1729,7 @@ static char pdFunctionConstantsKey;
+ @implementation MTLLibraryInternal (PDConstants)
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
+                                  error:(NSError **)error {
++  if (error) *error = nil;
+   Ivar iv = class_getInstanceVariable([MTLLibraryInternal class], "_library");
+   auto lib = *(std::shared_ptr<Indium::Library> *)((char *)self + ivar_getOffset(iv));
+   std::vector<IndiumPD::ConstantValue> v;
+diff --git a/src/Tools/pdmtl/objc/WindowServer.mm b/src/Tools/pdmtl/objc/WindowServer.mm
+new file mode 100644
+index 000000000000..8a8646b77be7
+--- /dev/null
++++ b/src/Tools/pdmtl/objc/WindowServer.mm
+@@ -0,0 +1,612 @@
++// SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
++// What macOS's SkyLight, QuartzCore and CoreDisplay ask of Metal beyond the documented API
++#import <Metal/MTLBufferInternal.h>
++#import <Metal/MTLCommandBufferInternal.h>
++#import <Metal/MTLCommandQueueInternal.h>
++#import <Metal/MTLComputeCommandEncoderInternal.h>
++#import <Metal/MTLComputePipeline.h>
++#import <Metal/MTLDeviceInternal.h>
++#import <Metal/MTLFunctionConstantValues.h>
++#import <Metal/MTLLibraryInternal.h>
++#import <Metal/MTLRenderCommandEncoderInternal.h>
++#import <Metal/MTLTextureDescriptor.h>
++#import <Metal/MTLTextureInternal.h>
++#include <IOKit/IOKitLib.h>
++#include <objc/runtime.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++@interface MTLDeviceInternal (PDRegistry)
++- (uint64_t)registryID;
++@end
++
++typedef struct {
++  const char *name;
++  uint64_t flags, kind, bytes, across, down, deep;
++} PDFormatInfo;
++
++enum { kColor = 1, kWrite = 2, kFilter = 4, kRender = 0x10, kBlend = 0x100, kCompressed = 0x400, kSRGB = 0x800 };
++
++static const struct PDFormat {
++  uint16_t format, bytes, components, flags;
++  const char *name;
++} formats[] = {
++#define F(number, bytes, components, flags, name) { number, bytes, components, flags, "MTLPixelFormat" name }
++#define C(number, bytes, components, name) F(number, bytes, components, kColor | kWrite | kFilter | kRender | kBlend, name)
++#define G(number, bytes, components, name) F(number, bytes, components, kColor | kFilter | kRender | kBlend | kSRGB, name)
++#define I(number, bytes, components, name) F(number, bytes, components, kColor | kWrite | kRender, name)
++#define B(number, bytes, flags, name) F(number, bytes, 4, kColor | kFilter | kCompressed | flags, name)
++  C(1, 1, 1, "A8Unorm"), C(10, 1, 1, "R8Unorm"), G(11, 1, 1, "R8Unorm_sRGB"), C(12, 1, 1, "R8Snorm"), I(13, 1, 1, "R8Uint"),
++  I(14, 1, 1, "R8Sint"), C(20, 2, 1, "R16Unorm"), C(22, 2, 1, "R16Snorm"), I(23, 2, 1, "R16Uint"), I(24, 2, 1, "R16Sint"),
++  C(25, 2, 1, "R16Float"), C(30, 2, 2, "RG8Unorm"), G(31, 2, 2, "RG8Unorm_sRGB"), C(32, 2, 2, "RG8Snorm"), I(33, 2, 2, "RG8Uint"),
++  I(34, 2, 2, "RG8Sint"), I(53, 4, 1, "R32Uint"), I(54, 4, 1, "R32Sint"), C(55, 4, 1, "R32Float"), C(60, 4, 2, "RG16Unorm"),
++  C(62, 4, 2, "RG16Snorm"), I(63, 4, 2, "RG16Uint"), I(64, 4, 2, "RG16Sint"), C(65, 4, 2, "RG16Float"), C(70, 4, 4, "RGBA8Unorm"),
++  G(71, 4, 4, "RGBA8Unorm_sRGB"), C(72, 4, 4, "RGBA8Snorm"), I(73, 4, 4, "RGBA8Uint"), I(74, 4, 4, "RGBA8Sint"),
++  C(80, 4, 4, "BGRA8Unorm"), G(81, 4, 4, "BGRA8Unorm_sRGB"), C(90, 4, 4, "RGB10A2Unorm"), I(91, 4, 4, "RGB10A2Uint"),
++  C(92, 4, 3, "RG11B10Float"), C(94, 4, 4, "BGR10A2Unorm"), I(103, 8, 2, "RG32Uint"), I(104, 8, 2, "RG32Sint"),
++  C(105, 8, 2, "RG32Float"), C(110, 8, 4, "RGBA16Unorm"), C(112, 8, 4, "RGBA16Snorm"), I(113, 8, 4, "RGBA16Uint"),
++  I(114, 8, 4, "RGBA16Sint"), C(115, 8, 4, "RGBA16Float"), I(123, 16, 4, "RGBA32Uint"), I(124, 16, 4, "RGBA32Sint"),
++  C(125, 16, 4, "RGBA32Float"), B(130, 8, 0, "BC1_RGBA"), B(131, 8, kSRGB, "BC1_RGBA_sRGB"), B(132, 16, 0, "BC2_RGBA"),
++  B(133, 16, kSRGB, "BC2_RGBA_sRGB"), B(134, 16, 0, "BC3_RGBA"), B(135, 16, kSRGB, "BC3_RGBA_sRGB"), B(140, 8, 0, "BC4_RUnorm"),
++  B(150, 16, 0, "BC6H_RGBFloat"), B(152, 16, 0, "BC7_RGBAUnorm"), B(153, 16, kSRGB, "BC7_RGBAUnorm_sRGB"),
++  F(250, 2, 1, kColor, "Depth16Unorm"), F(252, 4, 1, kColor, "Depth32Float"), F(253, 1, 1, kColor, "Stencil8"),
++  F(260, 8, 2, kColor, "Depth32Float_Stencil8"),
++};
++
++static const PDFormat *find(NSUInteger format) {
++  for (auto &f : formats)
++    if (f.format == format) return &f;
++  return NULL;
++}
++
++MTL_EXTERN const char *MTLPixelFormatGetName(NSUInteger format) {
++  const PDFormat *f = find(format);
++  return f ? f->name : "MTLPixelFormatInvalid";
++}
++
++MTL_EXTERN void MTLPixelFormatGetInfoForDevice(PDFormatInfo *out, id device, NSUInteger format) {
++  const PDFormat *f = find(format);
++  memset(out, 0, sizeof *out);
++  out->name = MTLPixelFormatGetName(format);
++  if (!f) return;
++  bool block = f->flags & kCompressed;
++  out->flags = f->flags, out->bytes = f->bytes;
++  out->across = block ? 4 : f->components, out->down = block ? 4 : 0, out->deep = block;
++}
++
++// QuartzCore compares the size to a surface's, zero lets every surface through
++MTL_EXTERN void MTLGetTextureLevelInfoForDeviceWithOptions(void *out) {
++  memset(out, 0, 0x68);
++}
++
++MTL_EXTERN id MTLCopyDeviceForRegistryID(uint64_t entry) {
++  id device = MTLCreateSystemDefaultDevice();
++  if ([(MTLDeviceInternal *)device registryID] == entry) return device;
++  [device release];
++  return nil;
++}
++
++MTL_EXTERN void _MTLOverrideCurrentPreferredDevice(id device) {
++}
++
++// how Apple's helper libraries report a wrong call; only the message, the caller goes on
++MTL_EXTERN bool MTLReportFailureTypeEnabled(NSUInteger type) {
++  return true;
++}
++
++MTL_EXTERN void MTLReportFailure(NSUInteger type, const char *function, NSUInteger line, NSString *format, ...) {
++  va_list list;
++  va_start(list, format);
++  NSString *text = [[NSString alloc] initWithFormat:format arguments:list];
++  va_end(list);
++  fprintf(stderr, "Metal: %s:%lu: %s\n", function ? function : "?", (unsigned long)line, text.UTF8String);
++  [text release];
++}
++
++MTL_EXTERN NSString *const MTLCommandBufferErrorDomain = @"MTLCommandBufferErrorDomain";
++
++@interface MTLFunctionDescriptor : NSObject <NSCopying>
++@property(nonatomic, copy) NSString *name, *specializedName;
++@property(nonatomic, copy) MTLFunctionConstantValues *constantValues;
++@property(nonatomic, copy) NSArray *binaryArchives;
++@property(nonatomic) NSUInteger options;
+++ (MTLFunctionDescriptor *)functionDescriptor;
++@end
++
++@implementation MTLFunctionDescriptor
+++ (MTLFunctionDescriptor *)functionDescriptor {
++  return [[[self alloc] init] autorelease];
++}
++- (id)copyWithZone:(NSZone *)zone {
++  MTLFunctionDescriptor *c = [[[self class] allocWithZone:zone] init];
++  c.name = _name, c.specializedName = _specializedName, c.constantValues = _constantValues;
++  c.binaryArchives = _binaryArchives, c.options = _options;
++  return c;
++}
++- (void)dealloc {
++  [_name release], [_specializedName release], [_constantValues release], [_binaryArchives release];
++  [super dealloc];
++}
++@end
++
++@implementation MTLLibraryInternal (PDWindowServer)
++- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:(NSError **)error {
++  if (error) *error = nil;
++  if (descriptor.constantValues)
++    return [(id)self newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
++  return [self newFunctionWithName:descriptor.name];
++}
++@end
++
++#define YES_TO(name) - (BOOL)name { return YES; }
++#define NO_TO(name) - (BOOL)name { return NO; }
++#define NUMBER(name, value) - (NSUInteger)name { return value; }
++
++@implementation MTLDeviceInternal (PDWindowServer)
++NUMBER(maxColorAttachments, 8)
++NUMBER(maxFragmentBuffers, 31)
++NUMBER(maxFragmentSamplers, 16)
++NUMBER(maxFragmentTextures, 128)
++NUMBER(maxFragmentInlineDataSize, 4096)
++NUMBER(maxVertexAttributes, 31)
++NUMBER(maxVertexBuffers, 31)
++NUMBER(maxVertexSamplers, 16)
++NUMBER(maxVertexTextures, 128)
++NUMBER(maxComputeThreadgroupMemory, 32768)
++NUMBER(maxVertexInlineDataSize, 4096)
++NUMBER(maxTextureWidth1D, 16384)
++NUMBER(maxTextureWidth2D, 16384)
++NUMBER(maxTextureHeight2D, 16384)
++NUMBER(maxTextureWidth3D, 2048)
++NUMBER(maxTextureHeight3D, 2048)
++NUMBER(maxTextureDepth3D, 2048)
++NUMBER(maxTextureLayers, 2048)
++NUMBER(minConstantBufferAlignmentBytes, 256)
++NUMBER(minBufferNoCopyAlignmentBytes, 4096)
++NUMBER(iosurfaceTextureAlignmentBytes, 64)
++NUMBER(iosurfaceReadOnlyTextureAlignmentBytes, 64)
++NUMBER(linearTextureAlignmentBytes, 256)
++NUMBER(deviceLinearTextureAlignmentBytes, 256)
++NUMBER(deviceLinearReadOnlyTextureAlignmentBytes, 256)
++NUMBER(featureProfile, 0)
++NO_TO(isFramebufferReadSupported)
++NO_TO(supportsBufferlessClientStorageTexture)
++NO_TO(supportsExtendedXR10Formats)
++NO_TO(supportsLossyCompression)
++NO_TO(supportsMemorylessRenderTargets)
++NO_TO(supportsNativeHardwareFP16)
++NO_TO(supportsRasterOrderGroups)
++NO_TO(supportsSIMDGroup)
++NO_TO(supportsSIMDReduction)
++NO_TO(supportsSIMDShuffleAndFill)
++NO_TO(supportsTileShaders)
++NO_TO(supportsYCBCRFormats12)
++NO_TO(supportsYCBCRPackedFormats12)
++NO_TO(supportPriorityBand)
++NO_TO(supportsArrayOfTextures)
++NO_TO(supportsAtomicFloat)
++NO_TO(supportsAtomicWaitNotify)
++NO_TO(supportsCommandBufferJump)
++NO_TO(supportsComputeCompressedTextureWrite)
++NO_TO(supportsConditionalLoadStore)
++NO_TO(supportsFP8)
++NO_TO(supportsFloat16BCubicFiltering)
++NO_TO(supportsMXU)
++NO_TO(supportsNorm16BCubicFiltering)
++NO_TO(supportsQuadShufflesAndBroadcast)
++NO_TO(supportsReadWriteTextureArgumentsTier2)
++NO_TO(supportsSIMDShufflesAndBroadcast)
++NO_TO(supportsWritableArrayOfTextures)
++- (BOOL)supportsTextureWriteRoundingMode:(NSUInteger)mode {
++  return NO;
++}
++- (id)targetDeviceArchitecture {
++  return nil;
++}
++- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
++                                                               error:(NSError **)error {
++  return [(id)self newComputePipelineStateWithDescriptor:descriptor options:0 reflection:nil error:error];
++}
++- (NSString *)productName {
++  return [(id)self name];
++}
++- (NSString *)vendorName {
++  return @"OpenXNU";
++}
++- (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)descriptor {
++  const PDFormat *f = find(descriptor.pixelFormat);
++  return f ? descriptor.width * f->bytes : 0;
++}
++- (id)libraryCacheStats {
++  return nil;
++}
++- (id)pipelineCacheStats {
++  return nil;
++}
++// CoreDisplay keeps this port as its accelerator and asks the registry about it
++- (mach_port_t)acceleratorPort {
++  static mach_port_t port;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{ port = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching([self registryID])); });
++  return port;
++}
++- (void)setGPUPriority:(NSUInteger)priority {
++}
++- (void)compilerPropagatesThreadPriority:(BOOL)value {
++}
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(struct __IOSurface *)surface
++                                     plane:(NSUInteger)plane slice:(NSUInteger)slice {
++  return slice ? nil : [(id)self newTextureWithDescriptor:descriptor iosurface:surface plane:plane];
++}
++// a copy: the CPU's later writes are not seen
++- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
++                              deallocator:(void (^)(void *, NSUInteger))deallocator {
++  id<MTLBuffer> b = [self newBufferWithBytes:bytes length:length options:options];
++  if (b && deallocator) deallocator(bytes, length);
++  return b;
++}
++- (id)newSharedEventWithMachPort:(mach_port_t)port {
++  return [(id)self newSharedEvent];
++}
++- (id)newResidencySetWithDescriptor:(id)descriptor error:(NSError **)error
++{
++  if (error) *error = nil;
++  return [[NSClassFromString(@"PDResidencySet") alloc] init];
++}
++@end
++
++// everything is resident already
++@interface PDResidencySet : NSObject
++@end
++@implementation PDResidencySet
++- (void)addAllocation:(id)allocation {
++}
++- (void)addAllocations:(const id *)allocations count:(NSUInteger)count {
++}
++- (void)removeAllocation:(id)allocation {
++}
++- (void)removeAllocations:(const id *)allocations count:(NSUInteger)count {
++}
++- (void)removeAllAllocations {
++}
++- (void)commit {
++}
++- (void)requestResidency {
++}
++- (void)endResidency {
++}
++@end
++
++@implementation MTLCommandQueueInternal (PDWindowServer)
++- (void)addResidencySet:(id)set {
++}
++- (void)removeResidencySet:(id)set {
++}
++- (void)setGPUPriority:(NSUInteger)priority {
++}
++- (BOOL)setGPUPriority:(NSUInteger)priority offset:(NSInteger)offset {
++  return YES;
++}
++- (void)setBackgroundGPUPriority:(NSUInteger)priority {
++}
++- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(NSInteger)offset {
++  return YES;
++}
++- (void)setSubmissionQueue:(dispatch_queue_t)queue {
++}
++- (void)setCompletionQueue:(dispatch_queue_t)queue {
++}
++@end
++
++@implementation MTLCommandBufferInternal (PDWindowServer)
++// where libraries keep notes that live as long as the command buffer
++- (NSMutableDictionary *)userDictionary {
++  static char key;
++  @synchronized(self) {
++    NSMutableDictionary *notes = objc_getAssociatedObject(self, &key);
++    if (!notes) {
++      notes = [NSMutableDictionary dictionary];
++      objc_setAssociatedObject(self, &key, notes, OBJC_ASSOCIATION_RETAIN);
++    }
++    return notes;
++  }
++}
++- (uint64_t)globalTraceObjectID {
++  return 0;
++}
++- (void)commitAndWaitUntilSubmitted {
++  [self commit];
++}
++- (void)useResidencySet:(id)set {
++}
++- (NSUInteger)protectionOptions {
++  return 0;
++}
++- (void)setProtectionOptions:(NSUInteger)options {
++}
++- (void)setResponsibleProcess:(pid_t)pid {
++}
++@end
++
++@implementation MTLComputeCommandEncoderInternal (PDTrace)
++- (uint64_t)globalTraceObjectID {
++  return 0;
++}
++@end
++
++@implementation MTLTextureInternal (PDWindowServer)
++- (BOOL)isCompressed {
++  return NO;
++}
++- (NSUInteger)compressionType {
++  return 0;
++}
++- (NSUInteger)protectionOptions {
++  return 0;
++}
++- (void)setResponsibleProcess:(pid_t)pid {
++}
++- (int)setOwnerWithIdentity:(mach_port_t)task {
++  return 0;
++}
++- (BOOL)isDrawable {
++  return NO;
++}
++- (void)setIsDrawable:(BOOL)value {
++}
++- (NSUInteger)uniqueId {
++  return (NSUInteger)self;
++}
++- (void)didModifyData {
++}
++@end
++
++@implementation MTLBufferInternal (PDWindowServer)
++- (NSUInteger)protectionOptions {
++  return 0;
++}
++- (void)setResponsibleProcess:(pid_t)pid {
++}
++- (int)setOwnerWithIdentity:(mach_port_t)task {
++  return 0;
++}
++@end
++
++@implementation MTLRenderPassDescriptor (PDWindowServer)
++static char pdFineGrainedBgKey;
++- (BOOL)fineGrainedBackgroundVisibilityEnabled {
++  return [objc_getAssociatedObject(self, &pdFineGrainedBgKey) boolValue];
++}
++- (void)setFineGrainedBackgroundVisibilityEnabled:(BOOL)enabled {
++  objc_setAssociatedObject(self, &pdFineGrainedBgKey, @(enabled), OBJC_ASSOCIATION_RETAIN);
++}
++@end
++
++@implementation MTLRenderCommandEncoderInternal (PDWindowServer)
++- (void)textureBarrier {
++}
++- (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)at samplerState:(id<MTLSamplerState>)sampler
++            atSamplerIndex:(NSUInteger)samplerAt {
++  [self setFragmentTexture:texture atIndex:at];
++  [self setFragmentSamplerState:sampler atIndex:samplerAt];
++}
++@end
++
++@interface MTLHeapDescriptor : NSObject
++@end
++@implementation MTLHeapDescriptor (PDWindowServer)
++- (void)setProtectionOptions:(NSUInteger)options {
++}
++@end
++
++@implementation MTLTextureDescriptor (PDWindowServer)
++- (NSUInteger)protectionOptions {
++  return 0;
++}
++- (void)setProtectionOptions:(NSUInteger)options {
++}
++- (void)setCompressionType:(NSInteger)type {
++}
++- (void)setFramebufferOnly:(BOOL)value {
++}
++- (void)setIsDrawable:(BOOL)value {
++}
++- (void)setForceResourceIndex:(BOOL)value {
++}
++- (void)setResourceIndex:(NSUInteger)index {
++}
++@end
++
++// PDMTL_MISSING=FILE: messages our classes do not know are written to FILE and answered with zero, to find what a program needs
++static void answerMissing(id self, SEL _cmd, NSInvocation *call) {
++  static FILE *log = fopen(getenv("PDMTL_MISSING"), "a");
++  if (log) fprintf(log, "%s %s\n", object_getClassName(self), sel_getName([call selector])), fflush(log);
++}
++
++static NSMethodSignature *anySignature(id self, SEL _cmd, SEL selector) {
++  Method m = class_getInstanceMethod(object_getClass(self), selector);
++  if (m) return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
++  char types[64] = "Q@:";
++  for (const char *c = sel_getName(selector); *c && strlen(types) < 60; c++)
++    if (*c == ':') strcat(types, "Q");
++  return [NSMethodSignature signatureWithObjCTypes:types];
++}
++
++__attribute__((constructor)) static void answerForMissing(void) {
++  if (!getenv("PDMTL_MISSING")) return;
++  unsigned count = 0;
++  const char *image = class_getImageName([MTLDeviceInternal class]), **names = objc_copyClassNamesForImage(image, &count);
++  for (unsigned i = 0; i < count; i++) {
++    Class c = objc_getClass(names[i]);
++    class_addMethod(c, @selector(methodSignatureForSelector:), (IMP)anySignature, "@@::");
++    class_addMethod(c, @selector(forwardInvocation:), (IMP)answerMissing, "v@:@");
++  }
++  free(names);
++}
++
++// Descriptions that libraries fill in for features we answer "no" to; they only have to exist and keep their values
++#define RECORD(name) \
++  @implementation name \
++  - (id)copyWithZone:(NSZone *)zone { \
++    return [self retain]; \
++  } \
++  @end
++
++@interface MTLLinkedFunctions : NSObject <NSCopying>
++@property(nonatomic, copy) NSArray *functions, *binaryFunctions, *privateFunctions;
++@property(nonatomic, copy) NSDictionary *groups;
+++ (MTLLinkedFunctions *)linkedFunctions;
++@end
++@implementation MTLLinkedFunctions
+++ (MTLLinkedFunctions *)linkedFunctions {
++  return [[[self alloc] init] autorelease];
++}
++- (id)copyWithZone:(NSZone *)zone {
++  MTLLinkedFunctions *c = [[[self class] allocWithZone:zone] init];
++  c.functions = _functions, c.binaryFunctions = _binaryFunctions, c.privateFunctions = _privateFunctions, c.groups = _groups;
++  return c;
++}
++- (void)dealloc {
++  [_functions release], [_binaryFunctions release], [_privateFunctions release], [_groups release];
++  [super dealloc];
++}
++@end
++
++@interface MTLBinaryArchiveDescriptor : NSObject <NSCopying>
++@property(nonatomic, retain) NSURL *url;
++@property(nonatomic) NSUInteger options;
++@end
++RECORD(MTLBinaryArchiveDescriptor)
++
++@interface MTLVisibleFunctionTableDescriptor : NSObject <NSCopying>
++@property(nonatomic) NSUInteger functionCount;
++@end
++RECORD(MTLVisibleFunctionTableDescriptor)
++
++@interface MTLRenderPipelineFunctionsDescriptor : NSObject <NSCopying>
++@property(nonatomic, retain) NSArray *vertexAdditionalBinaryFunctions, *fragmentAdditionalBinaryFunctions, *tileAdditionalBinaryFunctions;
++@end
++RECORD(MTLRenderPipelineFunctionsDescriptor)
++
++@interface MTLStitchedLibraryDescriptor : NSObject <NSCopying>
++@property(nonatomic, retain) NSArray *functionGraphs, *functions, *binaryArchives;
++@property(nonatomic) NSUInteger options;
++@end
++RECORD(MTLStitchedLibraryDescriptor)
++
++@interface MTLFunctionStitchingAttributeAlwaysInline : NSObject
++@end
++@implementation MTLFunctionStitchingAttributeAlwaysInline
++@end
++
++@interface MTLFunctionStitchingInputNode : NSObject <NSCopying>
++@property(nonatomic) NSUInteger argumentIndex;
++- (instancetype)initWithArgumentIndex:(NSUInteger)argument;
++@end
++@implementation MTLFunctionStitchingInputNode
++- (instancetype)initWithArgumentIndex:(NSUInteger)argument {
++  if ((self = [super init])) _argumentIndex = argument;
++  return self;
++}
++- (id)copyWithZone:(NSZone *)zone {
++  return [self retain];
++}
++@end
++
++@interface MTLFunctionStitchingFunctionNode : NSObject <NSCopying>
++@property(nonatomic, copy) NSString *name;
++@property(nonatomic, retain) NSArray *arguments, *controlDependencies;
++- (instancetype)initWithName:(NSString *)name arguments:(NSArray *)arguments controlDependencies:(NSArray *)dependencies;
++@end
++@implementation MTLFunctionStitchingFunctionNode
++- (instancetype)initWithName:(NSString *)name arguments:(NSArray *)arguments controlDependencies:(NSArray *)dependencies {
++  if ((self = [super init])) self.name = name, self.arguments = arguments, self.controlDependencies = dependencies;
++  return self;
++}
++- (id)copyWithZone:(NSZone *)zone {
++  return [self retain];
++}
++- (void)dealloc {
++  [_name release], [_arguments release], [_controlDependencies release];
++  [super dealloc];
++}
++@end
++
++@interface MTLFunctionStitchingGraph : NSObject <NSCopying>
++@property(nonatomic, copy) NSString *functionName;
++@property(nonatomic, retain) NSArray *nodes, *attributes;
++@property(nonatomic, retain) MTLFunctionStitchingFunctionNode *outputNode;
++- (instancetype)initWithFunctionName:(NSString *)name nodes:(NSArray *)nodes outputNode:(MTLFunctionStitchingFunctionNode *)output
++                          attributes:(NSArray *)attributes;
++@end
++@implementation MTLFunctionStitchingGraph
++- (instancetype)initWithFunctionName:(NSString *)name nodes:(NSArray *)nodes outputNode:(MTLFunctionStitchingFunctionNode *)output
++                          attributes:(NSArray *)attributes {
++  if ((self = [super init])) self.functionName = name, self.nodes = nodes, self.outputNode = output, self.attributes = attributes;
++  return self;
++}
++- (id)copyWithZone:(NSZone *)zone {
++  return [self retain];
++}
++- (void)dealloc {
++  [_functionName release], [_nodes release], [_attributes release], [_outputNode release];
++  [super dealloc];
++}
++@end
++
++@interface _MTLBinaryArchive : NSObject
++@end
++@implementation _MTLBinaryArchive
++@end
++
++#define STITCHING(name) \
++  @interface name : MTLFunctionStitchingInputNode \
++  @end \
++  @implementation name \
++  @end
++STITCHING(MTLFunctionStitchingBuiltinThreadPositionInGrid)
++STITCHING(MTLFunctionStitchingBuiltinThreadPositionInThreadgroup)
++STITCHING(MTLFunctionStitchingEarlyReturnNode)
++STITCHING(MTLFunctionStitchingInputBufferAddress)
++STITCHING(MTLFunctionStitchingInputImageblock)
++STITCHING(MTLFunctionStitchingInputSampler)
++STITCHING(MTLFunctionStitchingInputTexture)
++@interface MTLFunctionStitchingFunctionNodeSPI : MTLFunctionStitchingFunctionNode
++@end
++@implementation MTLFunctionStitchingFunctionNodeSPI
++@end
++@interface MTLFunctionStitchingGraphSPI : MTLFunctionStitchingGraph
++@end
++@implementation MTLFunctionStitchingGraphSPI
++@end
++
++MTL_EXTERN bool MTLGPUFamilySupportsSamplingFromPixelFormat(NSUInteger format, NSInteger family) {
++  return find(format) != NULL;
++}
++
++@implementation MTLDeviceInternal (PDUnsupported)
++static id unsupported(NSError **error, NSString *what) {
++  if (error)
++    *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:1
++                             userInfo:[NSDictionary dictionaryWithObject:[what stringByAppendingString:@" is not supported"]
++                                                                  forKey:NSLocalizedDescriptionKey]];
++  return nil;
++}
++- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error {
++  return unsupported(error, @"function stitching");
++}
++- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error {
++  return unsupported(error, @"a binary archive");
++}
++- (id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
++  return unsupported(error, @"a dynamic library");
++}
++@end
++
++@implementation MTLComputePipelineDescriptor (PDWindowServer)
++- (void)setDriverCompilerOptions:(id)options {
++}
++- (void)setTextureWriteRoundingMode:(NSUInteger)mode {
++}
++@end
+diff --git a/src/Tools/pdmtl/objc/samples/window/main.m b/src/Tools/pdmtl/objc/samples/window/main.m
+new file mode 100644
+index 000000000000..abfd1dc2f02a
+--- /dev/null
++++ b/src/Tools/pdmtl/objc/samples/window/main.m
+@@ -0,0 +1,191 @@
++// metal-window-test LIBRARY [SECONDS [copy]]: a turning triangle drawn by this Metal into surfaces and shown in a window
++// of the system's own AppKit, which is looked up at run time. 0 seconds: one frame, checked and not shown. copy: drawn into
++// a texture that is read back for every frame
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <dlfcn.h>
++#include <math.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define SIZE 480
++
++typedef struct { double x, y, w, h; } Frame;
++
++static void *(*make_space)(void), *(*make_context)(void *, size_t, size_t, size_t, size_t, void *, uint32_t), *(*make_image)(void *);
++static void (*release_image)(void *);
++
++static id<MTLCommandQueue> queue;
++static id<MTLRenderPipelineState> pipeline;
++static id<MTLTexture> target;
++static uint8_t pixels[SIZE * SIZE * 4];
++
++// one shown, one waiting to be shown, one being drawn
++#define SURFACES 3
++static id surfaces[SURFACES];
++static id<MTLTexture> targets[SURFACES];
++static const uint8_t *(*surface_base)(id);
++static size_t (*surface_row)(id);
++
++@protocol SurfaceDevice
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(id)surface plane:(NSUInteger)plane;
++@end
++
++static int make_surfaces(id<MTLDevice> device, MTLTextureDescriptor *td) {
++  void *lib = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
++  id (*create)(NSDictionary *) = (id(*)(NSDictionary *))dlsym(lib, "IOSurfaceCreate");
++
++  surface_base = (const uint8_t *(*)(id))dlsym(lib, "IOSurfaceGetBaseAddress");
++  surface_row = (size_t(*)(id))dlsym(lib, "IOSurfaceGetBytesPerRow");
++  for (int i = 0; create && i < SURFACES; i++) {
++    surfaces[i] = create(@{ @"IOSurfaceWidth": @SIZE, @"IOSurfaceHeight": @SIZE, @"IOSurfaceBytesPerElement": @4, @"IOSurfacePixelFormat": @((unsigned)'BGRA') });
++    targets[i] = surfaces[i] ? [(id<SurfaceDevice>)device newTextureWithDescriptor:td iosurface:surfaces[i] plane:0] : nil;
++    if (!targets[i])
++      return 0;
++  }
++  return create != 0;
++}
++
++static int draw(double angle) {
++  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++  float turn[2] = { (float)cos(angle), (float)sin(angle) };
++
++  pass.colorAttachments[0].texture = target;
++  pass.colorAttachments[0].loadAction = MTLLoadActionClear;
++  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++  pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.1, 0.15, 1);
++  id<MTLCommandBuffer> commands = [queue commandBuffer];
++  id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
++  [encoder setRenderPipelineState:pipeline];
++  [encoder setVertexBytes:turn length:sizeof(turn) atIndex:0];
++  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++  [encoder endEncoding];
++  [commands commit];
++  [commands waitUntilCompleted];
++  if (!surfaces[0])
++    [target getBytes:pixels bytesPerRow:SIZE * 4 fromRegion:MTLRegionMake2D(0, 0, SIZE, SIZE) mipmapLevel:0];
++  return commands.status == MTLCommandBufferStatusCompleted;
++}
++
++static const uint8_t *pixel(int x, int y) {
++  return pixels + (y * SIZE + x) * 4;
++}
++
++@interface Animation : NSObject {
++@public
++  id app, layer;
++  void *context;
++  NSTimeInterval start, spent;
++  double seconds;
++  int frames;
++}
++- (void)step:(id)timer;
++@end
++
++@implementation Animation
++- (void)step:(id)timer {
++  NSTimeInterval before = [NSDate timeIntervalSinceReferenceDate];
++  if (before - start >= seconds) {
++    printf("frames: %d in %.1f s, %.2f ms each to draw\n", frames, before - start, spent * 1000 / frames);
++    exit(0);
++  }
++  if (surfaces[0])
++    target = targets[frames % SURFACES];
++  draw(before - start);
++  spent += [NSDate timeIntervalSinceReferenceDate] - before;
++  frames++;
++  if (surfaces[0]) {
++    ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), surfaces[(frames - 1) % SURFACES]);
++    return;
++  }
++  void *image = make_image(context);
++  ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)image);
++  release_image(image);
++}
++@end
++
++int main(int argc, char **argv) {
++  setvbuf(stdout, 0, _IOLBF, 0);
++  @autoreleasepool {
++    double seconds = argc > 2 ? atof(argv[2]) : 0;
++    Dl_info where = { 0 };
++    NSError *error = nil;
++
++    dladdr((void *)MTLCreateSystemDefaultDevice, &where);
++    printf("library: %s\n", where.dli_fname);
++    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++    printf("device: %s\n", device ? device.name.UTF8String : "none");
++    if (!device || argc < 2)
++      return 1;
++    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]] error:&error];
++    if (!library) {
++      printf("no shaders: %s\n", error.localizedDescription.UTF8String);
++      return 1;
++    }
++    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
++    pd.vertexFunction = [library newFunctionWithName:@"corner"];
++    pd.fragmentFunction = [library newFunctionWithName:@"paint"];
++    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++    pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:SIZE height:SIZE mipmapped:NO];
++    td.usage = MTLTextureUsageRenderTarget;
++    if (argc > 3) {
++      target = [device newTextureWithDescriptor:td];
++    } else {
++      if (!make_surfaces(device, td)) {
++        printf("no surfaces\n");
++        return 1;
++      }
++      target = targets[0];
++    }
++    queue = [device newCommandQueue];
++    if (!pipeline || !target || !queue) {
++      printf("no pipeline: %s\n", error.localizedDescription.UTF8String);
++      return 1;
++    }
++    int done = draw(0);
++    if (surfaces[0]) {
++      for (int y = 0; y < SIZE; y++) {
++        memcpy(pixels + y * SIZE * 4, surface_base(surfaces[0]) + y * surface_row(surfaces[0]), SIZE * 4);
++      }
++    }
++    const uint8_t *top = pixel(SIZE / 2, SIZE / 8), *corner = pixel(4, 4), *middle = pixel(SIZE / 2, SIZE / 2);
++    int right = done && top[2] > 200 && top[1] < 60 && top[0] < 60 && corner[0] == 38 && corner[2] < 30 && middle[0] > 60 && middle[1] > 60 && middle[2] > 60;
++    printf("%s: top %d %d %d, middle %d %d %d, corner %d %d %d (red green blue)\n", right ? "ok" : "WRONG", top[2], top[1], top[0],
++           middle[2], middle[1], middle[0], corner[2], corner[1], corner[0]);
++    if (!right || seconds <= 0)
++      return !right;
++
++    void *kit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
++    make_space = dlsym(kit, "CGColorSpaceCreateDeviceRGB"), make_context = dlsym(kit, "CGBitmapContextCreate");
++    make_image = dlsym(kit, "CGBitmapContextCreateImage"), release_image = dlsym(kit, "CGImageRelease");
++    if (!make_space || !make_context || !make_image || !release_image)
++      return 2;
++    id app = ((id(*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
++    ((void (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
++    ((void (*)(id, SEL))objc_msgSend)(app, sel_registerName("finishLaunching"));
++    id window = ((id(*)(Class, SEL))objc_msgSend)(objc_getClass("NSWindow"), sel_registerName("alloc"));
++    window = ((id(*)(id, SEL, Frame, unsigned long, unsigned long, BOOL))objc_msgSend)(
++        window, sel_registerName("initWithContentRect:styleMask:backing:defer:"), (Frame){ 400, 180, SIZE, SIZE }, 1, 2, NO);
++    ((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("setTitle:"), @"OpenXNU Metal");
++    id view = ((id(*)(id, SEL))objc_msgSend)(window, sel_registerName("contentView"));
++    ((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setWantsLayer:"), YES);
++    id layer = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
++    ((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("makeKeyAndOrderFront:"), nil);
++    ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("orderFrontRegardless"));
++    ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
++
++    Animation *animation = [Animation new];
++
++    animation->app = app, animation->layer = layer, animation->seconds = seconds;
++    animation->context = make_context(pixels, SIZE, SIZE, 8, SIZE * 4, make_space(), 2 | 2 << 12);
++    animation->start = [NSDate timeIntervalSinceReferenceDate];
++    [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 target:animation selector:@selector(step:) userInfo:nil repeats:YES];
++    ((void (*)(id, SEL))objc_msgSend)(app, sel_registerName("run"));
++  }
++  return 0;
++}
+diff --git a/src/Tools/pdmtl/objc/samples/window/window.metal b/src/Tools/pdmtl/objc/samples/window/window.metal
+new file mode 100644
+index 000000000000..1218c8a682cd
+--- /dev/null
++++ b/src/Tools/pdmtl/objc/samples/window/window.metal
+@@ -0,0 +1,20 @@
++#include <metal_stdlib>
++using namespace metal;
++
++struct Out {
++  float4 at [[position]];
++  float3 colour;
++};
++
++vertex Out corner(uint i [[vertex_id]], constant float2 &turn [[buffer(0)]]) {
++  const float a = 2.0943951f * float(i) + 1.5707963f;
++  const float2 p = float2(cos(a), sin(a)) * 0.8f;
++  Out o;
++  o.at = float4(p.x * turn.x - p.y * turn.y, p.x * turn.y + p.y * turn.x, 0, 1);
++  o.colour = float3(i == 0, i == 1, i == 2);
++  return o;
++}
++
++fragment float4 paint(Out in [[stage_in]]) {
++  return float4(in.colour, 1);
++}
+diff --git a/src/Tools/pdmtl/pdmtl.c b/src/Tools/pdmtl/pdmtl.c
+index 66da5fce0f5b..1a52ee425e27 100644
+--- a/src/Tools/pdmtl/pdmtl.c
++++ b/src/Tools/pdmtl/pdmtl.c
+@@ -8,6 +8,7 @@
+ 
+ #include <sys/mman.h>
+ #include <dlfcn.h>
++#include <libkern/OSByteOrder.h>
+ #include <pthread.h>
+ #include <setjmp.h>
+ #include <signal.h>
+@@ -45,7 +46,7 @@ struct pdmtl_fn {
+ 
+ struct pdmtl_lib {
+   unsigned n;
+-  struct pdmtl_fn fn[64];
++  struct pdmtl_fn *fn;
+ };
+ 
+ static uint8_t *arena;
+@@ -138,6 +139,10 @@ static void chain_signal(int sig, siginfo_t *si, void *uc) {
+ static void on_signal(int sig, siginfo_t *si, void *uc) {
+   struct guard *g;
+ 
++#ifdef AIRJITD_VULKAN
++  if ((sig == SIGSEGV || sig == SIGBUS) && si && pd_vk_deferred_fault(si->si_addr))
++    return;
++#endif
+   pthread_once(&gonce, gkey_init);
+   g = pthread_getspecific(gkey);
+   // an abort is the app's own crash
+@@ -208,7 +213,8 @@ static unsigned nreleased;
+ 
+ uint32_t pdmtl_try_alloc(size_t len) {
+   pthread_mutex_lock(&arena_lock);
+-  size_t off = (arena_top + 255) & ~(size_t)255;
++  size_t align = len >= 4096 ? 4096 : 256;
++  size_t off = (arena_top + align - 1) & ~(align - 1);
+   unsigned best = nreleased;
+ 
+   // the smallest released block that holds len, whole
+@@ -278,6 +284,7 @@ int pdmtl_init(size_t bytes) {
+   memset(&sa, 0, sizeof(sa));
+   sa.sa_sigaction = on_signal;
+   sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
++  int installed_segv = 0, installed_bus = 0;
+   for (k = 0; k < PD_ARRAY_LEN(sigs); k++) {
+     // a host with its own handler keeps it: Wine's run with its masks on its signal stack, and a handler wrapped in
+     // this one left Wine threads off that stack, where xnu could not write the next frame and killed them with SIGILL
+@@ -285,8 +292,14 @@ int pdmtl_init(size_t bytes) {
+     if ((prev_sa[sigs[k]].sa_flags & SA_SIGINFO) || (prev_sa[sigs[k]].sa_handler != SIG_DFL &&
+                                                      prev_sa[sigs[k]].sa_handler != SIG_IGN))
+       continue;
+-    sigaction(sigs[k], &sa, 0);
++    if (sigaction(sigs[k], &sa, 0) == 0) {
++      if (sigs[k] == SIGSEGV) installed_segv = 1;
++      if (sigs[k] == SIGBUS) installed_bus = 1;
++    }
+   }
++#ifdef AIRJITD_VULKAN
++  pd_vk_deferred_set_ready(installed_segv && installed_bus);
++#endif
+   return 0;
+ }
+ 
+@@ -349,6 +362,19 @@ struct pdmtl_lib *pdmtl_lib_load_data(const void *data, size_t size) {
+   long len = (long)size;
+   struct pdmtl_lib *lib;
+ 
++  // a fat library: the AIR slice, the others hold code for Apple's own drivers
++  if (len >= 8 && !memcmp(m, "\xca\xfe\xba\xbe", 4)) {
++    uint32_t slices = OSReadBigInt32(m, 4);
++
++    for (uint32_t i = 0; i < slices && 28 + 20 * (long)i <= len; i++) {
++      const uint8_t *s = m + 8 + 20 * i;
++      uint64_t at = OSReadBigInt32(s, 8), bytes = OSReadBigInt32(s, 12);
++
++      if (OSReadBigInt32(s, 0) == 0x1000017 && at >= 8 && at + bytes <= (uint64_t)len)
++        return pdmtl_lib_load_data(m + at, bytes);
++    }
++    return 0;
++  }
+   if (len < 0x58 || memcmp(m, "MTLB", 4))
+     return 0;
+ 
+@@ -357,7 +383,9 @@ struct pdmtl_lib *pdmtl_lib_load_data(const void *data, size_t size) {
+   uint32_t nfn = (uint32_t)rd(m + flist, 4);
+   const uint8_t *p = m + flist + 4;
+ 
+-  for (uint32_t i = 0; i < nfn && lib->n < PD_ARRAY_LEN(lib->fn); i++) {
++  lib->fn = calloc(nfn ? nfn : 1, sizeof(*lib->fn));
++
++  for (uint32_t i = 0; i < nfn; i++) {
+     uint32_t esize = (uint32_t)rd(p, 4);
+     const uint8_t *t = p + 4, *end = p + esize;
+     char name[96] = "";
+@@ -617,6 +645,114 @@ unsigned pdmtl_fn_argmembers(const struct pdmtl_fn *fn, unsigned buffer, struct
+   return n;
+ }
+ 
++// air.normalize_function_constant_predicate.iN(x) is x != 0
++static void define_normalize(LLVMModuleRef mod, LLVMContextRef ctx) {
++  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
++    size_t n;
++    const char *name = LLVMGetValueName2(f, &n);
++
++    if (!LLVMIsDeclaration(f) || strncmp(name, "air.normalize_function_constant_predicate.", 42) || LLVMCountParams(f) != 1)
++      continue;
++
++    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
++    LLVMValueRef x = LLVMGetParam(f, 0);
++
++    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, f, ""));
++    LLVMBuildRet(b, LLVMBuildZExt(b, LLVMBuildICmp(b, LLVMIntNE, x, LLVMConstNull(LLVMTypeOf(x)), ""), LLVMTypeOf(x), ""));
++    LLVMDisposeBuilder(b);
++    LLVMSetLinkage(f, LLVMInternalLinkage);
++  }
++}
++
++// a texture that is not there and the sampler of plain reads carry nothing
++static void null_handles(LLVMModuleRef mod) {
++  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
++    size_t n;
++    const char *name = LLVMGetValueName2(f, &n);
++
++    if (!LLVMIsDeclaration(f) || (strncmp(name, "air.get_null_", 13) && strcmp(name, "air.get_read_sampler")))
++      continue;
++    for (LLVMUseRef u = LLVMGetFirstUse(f); u;) {
++      LLVMValueRef call = LLVMGetUser(u);
++
++      u = LLVMGetNextUse(u);
++      if (LLVMIsACallInst(call)) {
++        LLVMReplaceAllUsesWith(call, LLVMConstNull(LLVMTypeOf(call)));
++        LLVMInstructionEraseFromParent(call);
++      }
++    }
++  }
++}
++
++// An input or output with [[function_constant(c)]] is described as {[index], "air.function_constant", {c, ..}, kind, ..}.
++// One that is on becomes {[index], kind, ..}, one that is off {[index], "air.disabled"} and nothing reads it
++static void resolve_optional(LLVMContextRef ctx, LLVMValueRef fn, LLVMValueRef list, int args) {
++  LLVMValueRef items[128], ops[72], pred[4];
++  unsigned n = LLVMIsAMDNode(list) ? LLVMGetMDNodeNumOperands(list) : 0;
++
++  if (!n || n > 128)
++    return;
++  LLVMGetMDNodeOperands(list, items);
++  for (unsigned i = 0; i < n; i++) {
++    unsigned no = items[i] && LLVMIsAMDNode(items[i]) ? LLVMGetMDNodeNumOperands(items[i]) : 0, at = args ? 1 : 0, len = 0;
++    LLVMMetadataRef out[72];
++    const char *kind;
++    unsigned m = 0;
++
++    if (no < at + 3 || no > 72)
++      continue;
++    LLVMGetMDNodeOperands(items[i], ops);
++    kind = ops[at] ? LLVMGetMDString(ops[at], &len) : 0;
++    if (!kind || len != 21 || memcmp(kind, "air.function_constant", 21) || !LLVMIsAMDNode(ops[at + 1]) ||
++        LLVMGetMDNodeNumOperands(ops[at + 1]) > 4)
++      continue;
++    LLVMGetMDNodeOperands(ops[at + 1], pred);
++
++    LLVMValueRef g = pred[0] ? strip_casts(pred[0]) : 0;
++    LLVMValueRef v = g && LLVMIsAGlobalVariable(g) ? LLVMGetInitializer(g) : 0;
++    int on = v && !LLVMIsNull(v);
++
++    if (args)
++      out[m++] = LLVMValueAsMetadata(ops[0]);
++    if (on) {
++      for (unsigned k = at + 2; k < no; k++)
++        out[m++] = ops[k] ? LLVMValueAsMetadata(ops[k]) : LLVMMDStringInContext2(ctx, "", 0);
++    } else {
++      out[m++] = LLVMMDStringInContext2(ctx, "air.disabled", 12);
++      // keeps the entry apart from the others that are off
++      out[m++] = LLVMValueAsMetadata(LLVMConstInt(LLVMInt32TypeInContext(ctx), i, 0));
++      if (args && LLVMIsAConstantInt(ops[0]) && LLVMConstIntGetZExtValue(ops[0]) < LLVMCountParams(fn)) {
++        LLVMValueRef p = LLVMGetParam(fn, (unsigned)LLVMConstIntGetZExtValue(ops[0]));
++        LLVMReplaceAllUsesWith(p, LLVMConstNull(LLVMTypeOf(p)));
++      }
++    }
++    LLVMReplaceMDNodeOperandWith(list, i, LLVMMDNodeInContext2(ctx, out, m));
++  }
++}
++
++static void resolve_optionals(LLVMModuleRef mod, LLVMContextRef ctx) {
++  static const char *const lists[] = { "air.vertex", "air.fragment", "air.kernel" };
++
++  for (unsigned k = 0; k < 3; k++) {
++    unsigned n = LLVMGetNamedMetadataNumOperands(mod, lists[k]);
++    LLVMValueRef *eps = calloc(n ? n : 1, sizeof(*eps)), ops[8];
++
++    LLVMGetNamedMetadataOperands(mod, lists[k], eps);
++    for (unsigned i = 0; i < n; i++) {
++      unsigned no = LLVMGetMDNodeNumOperands(eps[i]);
++
++      if (no < 3 || no > 8)
++        continue;
++      LLVMGetMDNodeOperands(eps[i], ops);
++      if (!ops[0] || !LLVMIsAFunction(ops[0]) || !ops[1] || !ops[2])
++        continue;
++      resolve_optional(ctx, ops[0], ops[1], 0);
++      resolve_optional(ctx, ops[0], ops[2], 1);
++    }
++    free(eps);
++  }
++}
++
+ struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_constant *c, unsigned nc) {
+   LLVMContextRef ctx = LLVMContextCreate();
+   LLVMModuleRef mod = fn_module(fn, ctx);
+@@ -680,6 +816,7 @@ struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_con
+   free(md);
+ 
+   // globalopt runs the static initialisers (air.static_init) at compile time and folds what they computed
++  define_normalize(mod, ctx);
+   uncast_init_stores(mod);
+   LLVMPassBuilderOptionsRef o = LLVMCreatePassBuilderOptions();
+   LLVMErrorRef err = LLVMRunPasses(mod, "globalopt", 0, o);
+@@ -691,6 +828,15 @@ struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_con
+       LLVMGetArrayLength2(LLVMGlobalGetValueType(ctors)))
+     fprintf(stderr, "pdmtl: %s keeps static initialisers the executor does not run\n", fn->name);
+ 
++  resolve_optionals(mod, ctx);
++  null_handles(mod);
++
++  // what the constants turned off goes away, with the choices between textures that are there and not
++  o = LLVMCreatePassBuilderOptions();
++  if ((err = LLVMRunPasses(mod, "function(instsimplify,sccp,instsimplify,adce)", 0, o)))
++    LLVMConsumeError(err);
++  LLVMDisposePassBuilderOptions(o);
++
+   out = fn_from_module(fn, mod, "function specialization");
+ done:
+   LLVMDisposeModule(mod);
+@@ -971,6 +1117,29 @@ void pdmtl_sync(uint32_t off, uint32_t len) {
+   sync_bytes(off, len);
+ }
+ 
++int pdmtl_share(const struct PDDrawTex *t, uint32_t pitch, uint64_t size, int in, int *out, uint64_t *made) {
++#ifdef AIRJITD_VULKAN
++  return pd_vk_share(t, pitch, size, in, out, made);
++#else
++  (void)t, (void)pitch, (void)size, (void)in, (void)out, (void)made;
++  return -1;
++#endif
++}
++
++void pdmtl_unshare(uint32_t off) {
++#ifdef AIRJITD_VULKAN
++  pd_vk_unshare(off);
++#endif
++  (void)off;
++}
++
++void pdmtl_share_finish(uint32_t off) {
++#ifdef AIRJITD_VULKAN
++  pd_vk_share_finish(off);
++#endif
++  (void)off;
++}
++
+ void pdmtl_sync_all(void) {
+   vis_write(0, UINT32_MAX);
+ #ifdef AIRJITD_OPENGL
+diff --git a/src/Tools/pdmtl/pdmtl.h b/src/Tools/pdmtl/pdmtl.h
+index af26c8879cf6..e6a375b073af 100644
+--- a/src/Tools/pdmtl/pdmtl.h
++++ b/src/Tools/pdmtl/pdmtl.h
+@@ -141,6 +141,10 @@ void pdmtl_managed(uint32_t off, uint32_t len, int on);
+ void pdmtl_modified(uint32_t off, uint32_t len);
+ void pdmtl_sync(uint32_t off, uint32_t len);
+ void pdmtl_sync_all(void);
++// pd_vk_share and its companions (vk.h), -1 without Vulkan
++int pdmtl_share(const struct PDDrawTex *t, uint32_t pitch, uint64_t size, int in, int *out, uint64_t *made);
++void pdmtl_unshare(uint32_t off);
++void pdmtl_share_finish(uint32_t off);
+ // the end of a command buffer: its batch is submitted, and buffers the GPU wrote come back
+ void pdmtl_finish(void);
+ // visibility results: 8 bytes at arena offset off, the samples that pass in the draws run while the result is in use

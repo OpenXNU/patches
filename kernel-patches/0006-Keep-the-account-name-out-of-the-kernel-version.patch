@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:02 +0300
+Subject: [PATCH] Keep the account name out of the kernel version
+
+---
+ src/Kernel/xnu/config/newvers.pl | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/Kernel/xnu/config/newvers.pl b/src/Kernel/xnu/config/newvers.pl
+index 7f7cc3e0d87f..13e38eecf0f6 100755
+--- a/src/Kernel/xnu/config/newvers.pl
++++ b/src/Kernel/xnu/config/newvers.pl
+@@ -64,6 +64,7 @@ $BUILDER =~ s/[\n\t]//g;
+ my $RC_STRING = $ENV{'RC_ProjectNameAndSourceVersion'} . "~" . $ENV{'RC_ProjectBuildVersion'} if defined($ENV{'RC_XBS'});
+ # PureDarwin builds outside XBS but still name the source tag, not the build directory
+ $RC_STRING = $ENV{'PUREDARWIN_XNU_TAG'} if defined($ENV{'PUREDARWIN_XNU_TAG'});
++$BUILDER = "openxnu" if defined($ENV{'PUREDARWIN_XNU_TAG'});
+ 
+ # Handle four scenarios:
+ # SRCROOT=/tmp/xnu

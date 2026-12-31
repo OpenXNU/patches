@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:01 +0300
+Subject: [PATCH] Probe the PCH serial port only on Intel
+
+---
+ src/Kernel/xnu/pexpert/i386/pe_serial.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/Kernel/xnu/pexpert/i386/pe_serial.c b/src/Kernel/xnu/pexpert/i386/pe_serial.c
+index ac873e2024e1..c24915a7c2a2 100644
+--- a/src/Kernel/xnu/pexpert/i386/pe_serial.c
++++ b/src/Kernel/xnu/pexpert/i386/pe_serial.c
+@@ -34,6 +34,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/protos.h>
+ #include <pexpert/pexpert.h>
++#include <i386/cpuid.h>
+ 
+ struct pe_serial_functions {
+ 	void            (*uart_init) (void);
+@@ -280,6 +281,17 @@ mmio_uart_present( void )
+ 	return 1;
+ }
+ 
++// cpuid_info() is not set up yet when the console starts
++static boolean_t
++cpu_is_intel( void )
++{
++	uint32_t reg[4];
++
++	do_cpuid(0, reg);
++	const uint32_t vendor[] = { reg[ebx], reg[edx], reg[ecx] };
++	return memcmp(vendor, CPUID_VID_INTEL, sizeof(vendor)) == 0;
++}
++
+ static int
+ mmio_uart_probe( void )
+ {
+@@ -296,6 +308,11 @@ mmio_uart_probe( void )
+ 		return 1;
+ 	}
+ 
++	// the addresses below belong to Intel chipsets, the probe writes to whatever another one has there
++	if (!cpu_is_intel()) {
++		return 0;
++	}
++
+ 	// probe the two possible MMIO_UART2 addresses
+ 	mmio_uart_base = MMIO_UART2_BASE;
+ 	if (mmio_uart_present()) {

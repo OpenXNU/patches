@@ -35,4 +35,8 @@ The result is placed in `build/libraries`.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). No Apple source code is included in this repository.
+This project is licensed under the [MIT License](LICENSE).
+
+The kernel patches are under the license of the files they change. Some of them contain parts of XNU, IOHIDFamily and IOGraphics, which Apple released under the [Apple Public Source License 2.0](LICENSES/APSL-2.0.txt). PureDarwin's own files are under [MPL-2.0](LICENSES/MPL-2.0.txt) or [BSD-2-Clause](LICENSES/BSD-2-Clause.txt).
+
+No proprietary Apple code is included in this repository.

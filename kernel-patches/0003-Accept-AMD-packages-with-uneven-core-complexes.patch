@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:02 +0300
+Subject: [PATCH] Accept AMD packages with uneven core complexes
+
+---
+ src/Kernel/xnu/osfmk/i386/cpu_threads.c | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/Kernel/xnu/osfmk/i386/cpu_threads.c b/src/Kernel/xnu/osfmk/i386/cpu_threads.c
+index de602e1448b9..9d5c53ff7e83 100644
+--- a/src/Kernel/xnu/osfmk/i386/cpu_threads.c
++++ b/src/Kernel/xnu/osfmk/i386/cpu_threads.c
+@@ -1147,6 +1147,7 @@ x86_validate_topology(void)
+ 	uint32_t            nCPUs;
+ 	uint32_t            limit;
+ 	boolean_t           partial;
++	boolean_t           uniform;
+ 
+ 	if (topo_dbg) {
+ 		debug_topology_print();
+@@ -1161,7 +1162,9 @@ x86_validate_topology(void)
+ 	nCPUs = topoParms.nPackages * topoParms.nLThreadsPerPackage;
+ 	// a cpus= limit registers fewer threads than cpuid reports, so the per-die counts can't match
+ 	partial = real_ncpus < nCPUs && PE_parse_boot_argn("cpus", &limit, sizeof(limit));
+-	if (nCPUs != real_ncpus && !partial) {
++	// the core complexes of an AMD package can differ in size, only the links are checked there
++	uniform = !partial && cpuid_info()->cpuid_ven != CPUID_VEN_AMD;
++	if (nCPUs != real_ncpus && uniform) {
+ 		panic("x86_validate_topology() %d threads but %d registered from MADT",
+ 		    nCPUs, real_ncpus);
+ 	}
+@@ -1207,7 +1210,7 @@ x86_validate_topology(void)
+ 			}
+ 			TOPO_DBG("\n");
+ 
+-			if (!partial && !topoHybrid && nCores != topoParms.nLCoresPerDie) {
++			if (uniform && !topoHybrid && nCores != topoParms.nLCoresPerDie) {
+ 				panic("Should have %d Cores, but only found %d for Die %d",
+ 				    topoParms.nLCoresPerDie, nCores, die->pdie_num);
+ 			}
+@@ -1233,7 +1236,7 @@ x86_validate_topology(void)
+ 			}
+ 			TOPO_DBG("\n");
+ 
+-			if (!partial && nCPUs != topoParms.nLThreadsPerDie) {
++			if (uniform && nCPUs != topoParms.nLThreadsPerDie) {
+ 				panic("Should have %d Threads, but only found %d for Die %d",
+ 				    topoParms.nLThreadsPerDie, nCPUs, die->pdie_num);
+ 			}
+@@ -1242,7 +1245,7 @@ x86_validate_topology(void)
+ 			die = die->next_in_pkg;
+ 		}
+ 
+-		if (nDies != topoParms.nLDiesPerPackage) {
++		if (uniform && nDies != topoParms.nLDiesPerPackage) {
+ 			panic("Should have %d Dies, but only found %d for package %d",
+ 			    topoParms.nLDiesPerPackage, nDies, pkg->lpkg_num);
+ 		}
+@@ -1293,7 +1296,7 @@ x86_validate_topology(void)
+ 			core = core->next_in_pkg;
+ 		}
+ 
+-		if (!partial && !topoHybrid && nCores != topoParms.nLCoresPerPackage) {
++		if (uniform && !topoHybrid && nCores != topoParms.nLCoresPerPackage) {
+ 			panic("Should have %d Cores, but only found %d for package %d",
+ 			    topoParms.nLCoresPerPackage, nCores, pkg->lpkg_num);
+ 		}
+@@ -1318,7 +1321,7 @@ x86_validate_topology(void)
+ 			lcpu = lcpu->next_in_pkg;
+ 		}
+ 
+-		if (nCPUs != topoParms.nLThreadsPerPackage) {
++		if (uniform && nCPUs != topoParms.nLThreadsPerPackage) {
+ 			panic("Should have %d Threads, but only found %d for package %d",
+ 			    topoParms.nLThreadsPerPackage, nCPUs, pkg->lpkg_num);
+ 		}

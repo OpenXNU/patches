@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:56 +0300
+Subject: [PATCH] Send events with their children the way macOS 26 reads them
+
+---
+ .../IOHIDFamily/IOHIDFamily/IOHIDEvent.cpp    | 64 +++++++++----------
+ .../IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp   |  2 +
+ 2 files changed, 31 insertions(+), 35 deletions(-)
+
+diff --git a/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDFamily/IOHIDEvent.cpp b/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDFamily/IOHIDEvent.cpp
+index 6401aac60c55..a43c04826a25 100644
+--- a/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDFamily/IOHIDEvent.cpp
++++ b/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDFamily/IOHIDEvent.cpp
+@@ -658,7 +658,7 @@ IOHIDEvent * IOHIDEvent::absolutePointerEvent(
+     
+     
+     delta = buttonState ^ oldButtonState;
+-    for ( index=0; delta; delta>>=1, buttonState>>=1) {
++    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+         IOHIDEvent * subEvent;
+         
+         if ( (delta & 0x1) == 0 )
+@@ -717,7 +717,7 @@ IOHIDEvent * IOHIDEvent::relativePointerEventWithFixed(
+     
+     
+     delta = buttonState ^ oldButtonState;
+-    for ( index=0; delta; delta>>=1, buttonState>>=1) {
++    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+         IOHIDEvent * subEvent;
+         
+         if ( (delta & 0x1) == 0 )
+@@ -793,7 +793,7 @@ IOHIDEvent * IOHIDEvent::multiAxisPointerEvent(
+     data->button.mask   = buttonState;
+     
+     delta = buttonState ^ oldButtonState;
+-    for ( index=0; delta; delta>>=1, buttonState>>=1) {
++    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+         IOHIDEvent * subEvent;
+         
+         if ( (delta & 0x1) == 0 )
+@@ -1360,12 +1360,16 @@ IOHIDEvent * IOHIDEvent::genericGestureEvent(AbsoluteTime timeStamp, IOHIDGeneri
+ //==============================================================================
+ void IOHIDEvent::appendChild(IOHIDEvent *childEvent)
+ {
++    childEvent->_data->depth = _data->depth + 1;
+     if (!_children) {
+         const OSObject *events[] = { childEvent };
+ 
+         _children = OSArray::withObjects(events, 1);
+         
+-        _data->options |= kIOHIDEventOptionIsCollection;
++        // the buttons of a pointer do not make it a collection
++        if (_data->type != kIOHIDEventTypePointer) {
++            _data->options |= kIOHIDEventOptionIsCollection;
++        }
+     } else {
+         _children->setObject(childEvent);
+     }
+@@ -1508,7 +1512,7 @@ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ 
+         for(i=0 ;i<childCount; i++) {
+             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+-                length += child->getLength(count) - sizeof(IOHIDSystemQueueElement);
++                length += child->getLength(count);
+             }
+         }
+     }
+@@ -1542,7 +1546,10 @@ IOByteCount IOHIDEvent::appendBytes(UInt8 * bytes, IOByteCount withLength)
+ 
+         for(i=0 ;i<childCount; i++) {
+             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+-                size += child->appendBytes(bytes + size, withLength - size);
++                IOByteCount childBytes = child->readBytes(bytes + size, withLength - size);
++                if ( childBytes == 0 )
++                    break;
++                size += childBytes;
+             }
+         }
+     }
+@@ -1584,6 +1591,11 @@ IOHIDEvent * IOHIDEvent::withBytes(     const void *            bytes,
+ 
+     for (index=0; index < eventCount && offset<total; index++)
+     {
++        // every child comes with a queue element of its own
++        if ( parent && os_add_overflow(offset, (UInt32)sizeof(IOHIDSystemQueueElement), &offset) ) {
++            break;
++        }
++
+         if (os_add_overflow(attributeLength, offset, &sz)) {
+             break;
+         }
+@@ -1682,45 +1694,27 @@ IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength)
+ 
+     queueElement->timeStamp         = *((uint64_t *)&_timeStamp);
+     queueElement->options           = _options;
+-    queueElement->eventCount        = _eventCount;
++    queueElement->eventCount        = _eventCount ? _eventCount : 1;
+     queueElement->senderID          = _senderID;
+     queueElement->attributeLength   = 0;
+ 
+     //bytes += sizeof(IOHIDSystemQueueElement);
+     withLength -= sizeof(IOHIDSystemQueueElement);
+ 
+-    return appendBytes((UInt8 *)queueElement->payload, withLength);
++    IOByteCount payloadBytes = appendBytes((UInt8 *)queueElement->payload, withLength);
++    return payloadBytes ? (sizeof(IOHIDSystemQueueElement) + payloadBytes) : 0;
+ }
+ 
+ OSData *IOHIDEvent::createBytes()
+ {
+-    OSData *result = NULL;
+-    IOHIDSystemQueueElement queueElement = { 0 };
+-    
+-    result = OSData::withCapacity((unsigned int)getLength());
+-    require(result, exit);
+-    
+-    queueElement.timeStamp         = *((uint64_t *)&_timeStamp);
+-    queueElement.options           = _options;
+-    queueElement.eventCount        = _eventCount;
+-    queueElement.senderID          = _senderID;
+-    queueElement.attributeLength   = 0;
+-    
+-    result->appendBytes(&queueElement, sizeof(queueElement));
+-    result->appendBytes(_data, _data->size);
+-    
+-    require_quiet(_children, exit);
+-    
+-    for (unsigned int i = 0; i < _children->getCount(); i++) {
+-        IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
+-        if (!child) {
+-            continue;
+-        }
+-        
+-        result->appendBytes(child->_data, child->_data->size);
+-    }
+-    
+-exit:
++    IOByteCount length = getLength();
++    OSData *result = OSData::withCapacity((unsigned int)length);
++
++    // appending no bytes at all makes room for them
++    if ( result && ( !result->appendBytes(NULL, (unsigned int)length) ||
++                     !readBytes((void *)result->getBytesNoCopy(), length) ) )
++        OSSafeReleaseNULL(result);
++
+     return result;
+ }
+ 
+diff --git a/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp b/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
+index 24e0ece9a28e..6b140d66010d 100644
+--- a/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
++++ b/src/Kernel/Extensions/Input/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
+@@ -509,6 +509,8 @@ bool IOHIDSystem::start(IOService * provider)
+     bzero(evScreen, evScreenSize);
+     firstWaitCursorFrame = EV_WAITCURSOR;
+     maxWaitCursorFrame   = EV_MAXCURSOR;
++    clickSpaceThresh.x   = EV_DCLICKSPACE;
++    clickSpaceThresh.y   = EV_DCLICKSPACE;
+     createParameters();
+     
+     

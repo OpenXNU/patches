@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:01 +0300
+Subject: [PATCH] Count the threads of AMD CPUs and accept models XNU does not
+ list
+
+---
+ src/Kernel/xnu/osfmk/i386/cpuid.c | 28 ++++++++++++++++++++--------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/src/Kernel/xnu/osfmk/i386/cpuid.c b/src/Kernel/xnu/osfmk/i386/cpuid.c
+index 65430f986cac..5075c1842acc 100644
+--- a/src/Kernel/xnu/osfmk/i386/cpuid.c
++++ b/src/Kernel/xnu/osfmk/i386/cpuid.c
+@@ -755,13 +755,13 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 		cpuid_fn(0x80000008, reg);
+ 		info_p->cpuid_logical_per_package = bitfield32(reg[ecx], 7, 0) + 1;
+ 		info_p->cpuid_cores_per_package = info_p->cpuid_logical_per_package;
++	} else if (info_p->cpuid_ven == CPUID_VEN_AMD && info_p->cpuid_max_ext >= 0x80000008) {
++		/* The thread count. Leaf 1 only has the size of the APIC ID range, a power of two. */
++		cpuid_fn(0x80000008, reg);
++		info_p->cpuid_logical_per_package = bitfield32(reg[ecx], 7, 0) + 1;
+ 	} else if (info_p->cpuid_features & CPUID_FEATURE_HTT) {
+ 		info_p->cpuid_logical_per_package =
+ 		    bitfield32(reg[ebx], 23, 16);
+-	} else if (info_p->cpuid_ven == CPUID_VEN_AMD) {
+-		/* ThreadCount/CoreCount live in leaf 0x80000008 on AMD. */
+-		cpuid_fn(0x80000008, reg);
+-		info_p->cpuid_logical_per_package = bitfield32(reg[ecx], 7, 0) + 1;
+ 	} else {
+ 		info_p->cpuid_logical_per_package = 1;
+ 	}
+@@ -1105,6 +1105,11 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_GRANITERAPIDS_D:
+ 			cpufamily = CPUFAMILY_INTEL_EMERALDRAPIDS;
+ 			break;
++		default:
++			if (info_p->cpuid_ven == CPUID_VEN_INTEL) {
++				cpufamily = CPUFAMILY_INTEL_COMETLAKE;
++			}
++			break;
+ 		}
+ 		break;
+ 
+@@ -1147,6 +1152,7 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_AMD_CARRIZO:
+ 		case CPUID_MODEL_AMD_BRISTOL_RIDGE:
+ 		case CPUID_MODEL_AMD_STONEY_RIDGE:
++		default:
+ 			cpufamily = CPUFAMILY_AMD_EXCAVATOR;
+ 			break;
+ 		}
+@@ -1157,6 +1163,7 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 			cpufamily = CPUFAMILY_AMD_JAGUAR;
+ 			break;
+ 		case CPUID_MODEL_AMD_MULLINS:           /* BEEMA, STEPPE EAGLE, CROWNED EAGLE */
++		default:
+ 			cpufamily = CPUFAMILY_AMD_PUMA;
+ 			break;
+ 		}
+@@ -1178,6 +1185,7 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_AMD_MATISSE:
+ 		case CPUID_MODEL_AMD_VAN_GOGH:
+ 		case CPUID_MODEL_AMD_MENDOCINO:
++		default:
+ 			cpufamily = CPUFAMILY_AMD_ZEN2;
+ 			break;
+ 		}
+@@ -1199,6 +1207,7 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_AMD_PHOENIX:
+ 		case CPUID_MODEL_AMD_HAWKPOINT:
+ 		case CPUID_MODEL_AMD_PHOENIX2:
++		default:
+ 			cpufamily = CPUFAMILY_AMD_ZEN4;
+ 			break;
+ 		}
+@@ -1209,6 +1218,7 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		case CPUID_MODEL_AMD_TURIN:
+ 		case CPUID_MODEL_AMD_TURIN_2:
+ 		case CPUID_MODEL_AMD_TURIN_DENSE:
++		default:
+ 			cpufamily = CPUFAMILY_AMD_ZEN5;
+ 			break;
+ 		}
+@@ -1329,13 +1339,15 @@ cpuid_set_info(void)
+             case CPUFAMILY_AMD_ZEN4:
+             case CPUFAMILY_AMD_ZEN5: {
+                 uint32_t reg[4];
+-                uint32_t threads_per_core;
++                uint32_t threads_per_core = 1;
+ 
+                 cpuid_set_cache_info(info_p);
+                 info_p->thread_count = info_p->cpuid_logical_per_package;
+-                cpuid_fn(0x8000001E, reg);
+-                threads_per_core = bitfield32(reg[ebx], 15, 8) + 1;
+-                info_p->core_count = info_p->thread_count / threads_per_core;
++                if (info_p->cpuid_max_ext >= 0x8000001E) {
++                    cpuid_fn(0x8000001E, reg);
++                    threads_per_core = bitfield32(reg[ebx], 15, 8) + 1;
++                }
++                info_p->core_count = MAX(info_p->thread_count / threads_per_core, 1);
+                 info_p->cpuid_cores_per_package = info_p->core_count;
+                 break;
+             }

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:02 +0300
+Subject: [PATCH] Give early NMIs a page table to return to
+
+---
+ src/Kernel/xnu/osfmk/x86_64/pmap.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/Kernel/xnu/osfmk/x86_64/pmap.c b/src/Kernel/xnu/osfmk/x86_64/pmap.c
+index 96ade628dc5b..4c98dcecccb1 100644
+--- a/src/Kernel/xnu/osfmk/x86_64/pmap.c
++++ b/src/Kernel/xnu/osfmk/x86_64/pmap.c
+@@ -326,6 +326,8 @@ pmap_cpu_init(void)
+ 	 */
+ 	cdp->cpu_kernel_cr3 = kernel_pmap->pm_cr3;
+ 	cpu_shadowp(cdp->cpu_number)->cpu_kernel_cr3 = cdp->cpu_kernel_cr3;
++	/* an NMI before the first task switch returns through this one */
++	cpu_shadowp(cdp->cpu_number)->cpu_shadowtask_cr3 = cdp->cpu_kernel_cr3;
+ 	cdp->cpu_active_cr3 = kernel_pmap->pm_cr3;
+ 	cdp->cpu_tlb_invalid = 0;
+ 	cdp->cpu_task_map = TASK_MAP_64BIT;
+@@ -510,6 +512,7 @@ pmap_bootstrap(
+ 	pmap_pcid_initialize_kernel(kernel_pmap);
+ 
+ 	current_cpu_datap()->cpu_kernel_cr3 = cpu_shadowp(cpu_number())->cpu_kernel_cr3 = (addr64_t) kernel_pmap->pm_cr3;
++	cpu_shadowp(cpu_number())->cpu_shadowtask_cr3 = (addr64_t) kernel_pmap->pm_cr3;
+ 
+ 	nkpt = NKPT;
+ 	OSAddAtomic(NKPT, &inuse_ptepages_count);

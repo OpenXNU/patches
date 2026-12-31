@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:56 +0300
+Subject: [PATCH] Register all CPUs before the first one starts
+
+---
+ .../PDACPIPlatform/PDACPIPlatformExpert.cpp   | 25 ++++++++++---------
+ .../PDACPIPlatform/PDACPIPlatformExpert.h     |  3 +++
+ 2 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.cpp b/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.cpp
+index abf7c7baa705..f24ae5014179 100644
+--- a/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.cpp
++++ b/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.cpp
+@@ -384,9 +384,11 @@ bool PDACPIPlatformExpert::start(IOService *provider) {
+ 	bootCPU->init();
+ 	// attach(0) would make the cpu the IOService root and unbalance the root busy count
+ 	bootCPU->attach(this);
+-	if (!bootCPU->startCommon(fCPUCount)) return false;
+ 
++	// The commpage copies the topology as soon as startCommon() sets the CPU count.
+ 	if (fCPUCount > 1) registerProcessors();
++	if (!bootCPU->startCommon(fCPUCount)) return false;
++	if (fCPUCount > 1) startProcessors();
+ 
+ 	publishRTC();
+ 	setupNVRAM();
+@@ -1142,14 +1144,11 @@ unsigned PDACPIPlatformExpert::enumerateProcessorsFromMADT(void) {
+ // Two passes, as ml_processor_register requires: register every CPU so the
+ // topology sort sees the full set, then start them.
+ void PDACPIPlatformExpert::registerProcessors(void) {
+-	processor_t procs[kMaxCPUs];
+-	AppleI386CPU *cpus[kMaxCPUs];
+-
+ 	// cpu_id is an IOCPU *, not an index: PE_cpu_machine_init() casts it back.
+-	cpus[0] = bootCPU;
++	fCPUs[0] = bootCPU;
+ 	for (unsigned i = 1; i < fCPUCount; i++) {
+-		cpus[i] = new AppleI386CPU;
+-		if (cpus[i] == 0 || !cpus[i]->prepareSecondary(this, i)) {
++		fCPUs[i] = new AppleI386CPU;
++		if (fCPUs[i] == 0 || !fCPUs[i]->prepareSecondary(this, i)) {
+ 			kprintf("PDACPIPlatform: no IOCPU for LAPIC %u; capping at %u CPUs\n",
+ 			        fLapicIds[i], i);
+ 			fCPUCount = i;
+@@ -1158,9 +1157,9 @@ void PDACPIPlatformExpert::registerProcessors(void) {
+ 	}
+ 
+ 	for (unsigned i = 0; i < fCPUCount; i++) {
+-		procs[i] = NULL;
+-		kern_return_t kr = ml_processor_register((cpu_id_t)cpus[i],
+-		                                         fLapicIds[i], &procs[i],
++		fProcessors[i] = NULL;
++		kern_return_t kr = ml_processor_register((cpu_id_t)fCPUs[i],
++		                                         fLapicIds[i], &fProcessors[i],
+ 		                                         i == 0, FALSE);
+ 		if (kr != KERN_SUCCESS) {
+ 			kprintf("PDACPIPlatform: registering LAPIC %u failed (0x%x)\n",
+@@ -1169,10 +1168,12 @@ void PDACPIPlatformExpert::registerProcessors(void) {
+ 			break;
+ 		}
+ 	}
++}
+ 
++void PDACPIPlatformExpert::startProcessors(void) {
+ 	for (unsigned i = 0; i < fCPUCount; i++) {
+-		kern_return_t kr = ml_processor_register((cpu_id_t)cpus[i],
+-		                                         fLapicIds[i], &procs[i],
++		kern_return_t kr = ml_processor_register((cpu_id_t)fCPUs[i],
++		                                         fLapicIds[i], &fProcessors[i],
+ 		                                         i == 0, TRUE);
+ 		if (kr != KERN_SUCCESS) {
+ 			kprintf("PDACPIPlatform: starting LAPIC %u failed (0x%x)\n",
+diff --git a/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.h b/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.h
+index 1f17ac883841..65bb3655dc30 100644
+--- a/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.h
++++ b/src/Kernel/Extensions/Platform/PDACPIPlatform/PDACPIPlatformExpert.h
+@@ -70,10 +70,13 @@ private:
+ 	// Enabled processors' LAPIC ids, boot CPU first (XNU assigns it slot 0).
+ 	enum { kMaxCPUs = 64 };
+ 	uint32_t fLapicIds[kMaxCPUs];
++	AppleI386CPU *fCPUs[kMaxCPUs];
++	processor_t fProcessors[kMaxCPUs];
+ 	unsigned fCPUCount;
+ 
+ 	unsigned enumerateProcessorsFromMADT(void);
+ 	void     registerProcessors(void);
++	void     startProcessors(void);
+ 
+ 	static int handlePEHaltRestart(unsigned int type);
+ 

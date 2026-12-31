@@ -1,0 +1,1430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:56 +0300
+Subject: [PATCH] Queue virtio disk requests and scan out GPU memory
+
+---
+ .../VirtIO/IOVirtIOBlock/IOVirtIOBlock.cpp    | 491 ++++++++++++------
+ .../VirtIO/IOVirtIOBlock/IOVirtIOBlock.h      |  80 ++-
+ .../IOVirtIOBlock/IOVirtIOBlockDisk.cpp       |  10 +-
+ .../VirtIO/IOVirtIOGPU/IOVirtIOGPU.cpp        | 336 ++++++++++--
+ .../VirtIO/IOVirtIOGPU/IOVirtIOGPU.h          |  57 ++
+ .../VirtIO/IOVirtIOGPU/IOVirtIOGPUDisplay.cpp |   2 +-
+ 6 files changed, 746 insertions(+), 230 deletions(-)
+
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.cpp b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.cpp
+index 688992f321c3..49c3829feb69 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.cpp
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.cpp
+@@ -64,7 +64,8 @@ IOVirtIOBlock::start(IOService *provider)
+     uint32_t offered = fTransport.deviceFeaturesLow();
+     uint32_t wanted  = offered & (kVirtIOBlkFBlkSize | kVirtIOBlkFFlush |
+                                   kVirtIOBlkFRO | kVirtIOBlkFSegMax |
+-                                  kVirtIOBlkFSizeMax | kVirtIOBlkFGeometry);
++                                  kVirtIOBlkFSizeMax | kVirtIOBlkFGeometry |
++                                  kVirtIOBlkFIndirect);
+     if (!fTransport.negotiateFeatures(wanted)) {
+         IOLog("IOVirtIOBlock: device rejected feature negotiation\n");
+         return false;
+@@ -101,41 +102,35 @@ IOVirtIOBlock::start(IOService *provider)
+         return false;
+     }
+ 
+-    // Header and status in one contiguous page-safe allocation.
+-    fReqBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+-        sizeof(VirtIOBlkReqHdr) + 1, 0xFFFFFFFFULL);
+-    if (!fReqBuf) {
+-        IOLog("IOVirtIOBlock: failed to allocate request buffer\n");
++    fLock = IOLockAlloc();
++    if (!fLock)
+         return false;
++
++    fIndirect = (wanted & kVirtIOBlkFIndirect) != 0;
++    fMaxData = fIndirect ? kMaxDataDesc : kMaxDirect;
++    if (wanted & kVirtIOBlkFSegMax) {
++        uint32_t most = cfgRead32(cfg, kBlkCfgSegMax);
++        if (most > 0 && most < fMaxData)
++            fMaxData = most;
+     }
+-    fReqBuf->prepare();
+-    fReqHdr    = (VirtIOBlkReqHdr *)fReqBuf->getBytesNoCopy();
+-    fReqStatus = (volatile uint8_t *)(fReqHdr + 1);
+-    IOByteCount seglen = 0;
+-    fReqHdrPhys    = fReqBuf->getPhysicalSegment(0, &seglen, 0);
+-    fReqStatusPhys = fReqHdrPhys + sizeof(VirtIOBlkReqHdr);
+-    if (!fReqHdrPhys) {
+-        IOLog("IOVirtIOBlock: request buffer has no physical address\n");
++    if (!setupSlots()) {
++        IOLog("IOVirtIOBlock: failed to allocate request memory\n");
+         return false;
+     }
+ 
+-    fLock = IOLockAlloc();
+-    if (!fLock)
+-        return false;
+-
+-    // without a usable interrupt every request is polled as before
+     if (!setupInterrupt())
++        return false;
++    if (!fUseInterrupts)
+         IOLog("IOVirtIOBlock: no interrupt, polling for completions\n");
+ 
+     fTransport.setDriverOk();
+ 
+-    IOLog("IOVirtIOBlock: %llu blocks of %u bytes (%llu MB)%s%s%s\n",
++    IOLog("IOVirtIOBlock: %llu blocks of %u bytes (%llu MB)%s%s%s, %u segments\n",
+           fBlockCount, (unsigned)fBlockSize,
+           (fBlockCount * fBlockSize) >> 20,
+           fReadOnly ? ", read-only" : "",
+           fHasFlush ? ", flush" : "",
+-          fUseInterrupts ? ", interrupt driven" : "");
++          fUseInterrupts ? ", interrupt driven" : "", fMaxData);
+ 
+     fDisk = new IOVirtIOBlockDisk;
+     if (!fDisk || !fDisk->initWithController(this)) {
+@@ -163,6 +158,12 @@ IOVirtIOBlock::stop(IOService *provider)
+         fDisk->release();
+         fDisk = NULL;
+     }
++    if (fTimer) {
++        fTimer->cancelTimeout();
++        if (fWorkLoop)
++            fWorkLoop->removeEventSource(fTimer);
++        OSSafeReleaseNULL(fTimer);
++    }
+     if (fInterruptSource) {
+         fInterruptSource->disable();
+         if (fWorkLoop)
+@@ -185,6 +186,7 @@ IOVirtIOBlock::free()
+         fInterruptSource->release();
+         fInterruptSource = NULL;
+     }
++    OSSafeReleaseNULL(fTimer);
+     if (fWorkLoop) {
+         fWorkLoop->release();
+         fWorkLoop = NULL;
+@@ -193,10 +195,14 @@ IOVirtIOBlock::free()
+         IOLockFree(fLock);
+         fLock = NULL;
+     }
+-    if (fReqBuf) {
+-        fReqBuf->complete();
+-        fReqBuf->release();
+-        fReqBuf = NULL;
++    if (fSlotMem) {
++        fSlotMem->complete();
++        fSlotMem->release();
++        fSlotMem = NULL;
++    }
++    if (fRequests) {
++        IOFree(fRequests, kRequests * sizeof(*fRequests));
++        fRequests = NULL;
+     }
+     if (fPCIDevice) {
+         fPCIDevice->release();
+@@ -205,24 +211,57 @@ IOVirtIOBlock::free()
+     super::free();
+ }
+ 
++bool
++IOVirtIOBlock::setupSlots()
++{
++    static_assert(sizeof(Slot) <= PAGE_SIZE, "a slot has one page");
++    static_assert(kSlots <= 64, "free slots are bits of one word");
++
++    fSlotMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
++        kSlots * PAGE_SIZE, 0xFFFFF000ULL);
++    fRequests = (VirtIOBlkRequest *)IOMalloc(kRequests * sizeof(*fRequests));
++    if (!fSlotMem || !fRequests || fSlotMem->prepare() != kIOReturnSuccess)
++        return false;
++    IOByteCount seglen = 0;
++    fSlotPhys = fSlotMem->getPhysicalSegment(0, &seglen, 0);
++    if (!fSlotPhys || seglen < kSlots * PAGE_SIZE)
++        return false;
++
++    fFreeSlots = ~0ULL >> (64 - kSlots);
++    fPending = NULL;
++    fPendingTail = &fPending;
++    fFreeRequests = NULL;
++    for (unsigned i = 0; i < kRequests; i++) {
++        fRequests[i].next = fFreeRequests;
++        fFreeRequests = &fRequests[i];
++    }
++    fTransport.enableFreeList(&fQueue);
++    return true;
++}
++
+ // the pci nub's first interrupt is the legacy intx line, the only one without msi
+ bool
+ IOVirtIOBlock::setupInterrupt()
+ {
+     int type = 0;
+ 
+-    if (fPCIDevice->getInterruptType(0, &type) != kIOReturnSuccess)
+-        return false;
+-
+     fWorkLoop = IOWorkLoop::workLoop();
+     if (!fWorkLoop)
+         return false;
++    fTimer = IOTimerEventSource::timerEventSource(this,
++        OSMemberFunctionCast(IOTimerEventSource::Action, this, &IOVirtIOBlock::timerFired));
++    if (!fTimer || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess)
++        return false;
++
++    if (fPCIDevice->getInterruptType(0, &type) != kIOReturnSuccess)
++        return true;
+     fInterruptSource = IOInterruptEventSource::interruptEventSource(this,
+         OSMemberFunctionCast(IOInterruptEventAction, this, &IOVirtIOBlock::interruptOccurred),
+         fPCIDevice, 0);
+     if (!fInterruptSource || fWorkLoop->addEventSource(fInterruptSource) != kIOReturnSuccess) {
+         OSSafeReleaseNULL(fInterruptSource);
+-        return false;
++        return true;
+     }
+     fInterruptSource->enable();
+     fUseInterrupts = true;
+@@ -233,183 +272,288 @@ IOVirtIOBlock::setupInterrupt()
+ void
+ IOVirtIOBlock::interruptOccurred(IOInterruptEventSource *, int)
+ {
+-    // reading the isr acknowledges it and drops the line
+-    uint8_t isr = fTransport.readIsr();
++    VirtIOBlkRequest *over = NULL;
+ 
+-    if (!(isr & 1))
++    // reading the isr acknowledges it and drops the line
++    if (!(fTransport.readIsr() & 1))
+         return;
+     IOLockLock(fLock);
+-    IOLockWakeup(fLock, &fQueue, false);
++    fMissed = 0;
++    reap(&over);
++    pump();
+     IOLockUnlock(fLock);
++    complete(over);
+ }
+ 
+-// caller holds fLock, the interrupt action takes it to wake the sleeper so no wakeup is lost
+-bool
+-IOVirtIOBlock::waitForCompletion()
++void
++IOVirtIOBlock::timerFired(IOTimerEventSource *)
+ {
+-    // a completion the interrupt never reported within this long means the line is dead
+-    static const unsigned kLostInterruptMs = 2000;
+-    static const unsigned kSpinUs = 50;
+-    static const uint16_t VRING_AVAIL_F_NO_INTERRUPT = 1;
+-    volatile VRingUsedHdr *uh = (volatile VRingUsedHdr *)fQueue.used;
+-    uint64_t deadline, now;
++    VirtIOBlkRequest *over = NULL;
+ 
+-    if (!fUseInterrupts)
+-        return fTransport.pollForCompletion(&fQueue, kIOTimeoutMs);
+-
+-    // a fast completion lands within microseconds, cheaper to catch than an interrupt's two wakeups,
+-    // so the device is asked not to raise one meanwhile. re-armed before the idx check below sleeps
+-    volatile VRingAvailHdr *ah = (volatile VRingAvailHdr *)fQueue.avail;
+-    ah->flags = VRING_AVAIL_F_NO_INTERRUPT;
+-    for (unsigned spin = 0; spin < kSpinUs && uh->idx == fQueue.lastUsedIdx; spin++)
+-        IODelay(1);
+-    ah->flags = 0;
+-    __sync_synchronize();
+-
+-    clock_interval_to_deadline(kIOTimeoutMs, kMillisecondScale, &deadline);
+-    while (uh->idx == fQueue.lastUsedIdx) {
+-        uint64_t slice;
+-
+-        clock_interval_to_deadline(kLostInterruptMs, kMillisecondScale, &slice);
+-        if (slice > deadline)
+-            slice = deadline;
+-        if (IOLockSleepDeadline(fLock, &fQueue, slice, THREAD_UNINT) != THREAD_TIMED_OUT)
+-            continue;
+-        if (uh->idx != fQueue.lastUsedIdx) {
+-            IOLog("IOVirtIOBlock: request completed without an interrupt, polling from now on\n");
+-            fUseInterrupts = false;
+-            break;
+-        }
+-        clock_get_uptime(&now);
+-        if (now >= deadline) {
+-            fQueue.stalled = true;
+-            return false;
+-        }
++    IOLockLock(fLock);
++    if (reap(&over) != 0 && fUseInterrupts) {
++        fUseInterrupts = ++fMissed < kMaxMissed;
++        IOLog("IOVirtIOBlock: requests completed without an interrupt%s\n",
++              fUseInterrupts ? "" : ", polling from now on");
+     }
+-    OSSynchronizeIO();
+-    return fTransport.pollForCompletion(&fQueue, 0);
++    pump();
++    if (fFreeSlots != ~0ULL >> (64 - kSlots))
++        fTimer->setTimeoutMS(fUseInterrupts ? kWatchdogMs : 1);
++    IOLockUnlock(fLock);
++    complete(over);
+ }
+ 
+-// the interrupt wait drops fLock while it sleeps. one request at a time keeps other callers off the shared
+-// header and status byte until this one has read its result, caller holds fLock
+-IOReturn
+-IOVirtIOBlock::submit(uint32_t type, uint64_t sector,
+-                      IOMemoryDescriptor *buffer, UInt64 offset, UInt64 length,
+-                      bool deviceWrites)
++// everything below runs with fLock held, except complete()
++VirtIOBlkRequest *
++IOVirtIOBlock::takeRequest()
+ {
+-    while (fInFlight)
+-        IOLockSleep(fLock, &fInFlight, THREAD_UNINT);
+-    fInFlight = true;
+-    IOReturn ret = submitOne(type, sector, buffer, offset, length, deviceWrites);
+-    fInFlight = false;
+-    IOLockWakeup(fLock, &fInFlight, false);
+-    return ret;
++    while (!fFreeRequests)
++        IOLockSleep(fLock, &fFreeRequests, THREAD_UNINT);
++    VirtIOBlkRequest *request = fFreeRequests;
++    fFreeRequests = request->next;
++    bzero(request, sizeof(*request));
++    return request;
+ }
+ 
+-// Build and run one request chain covering [offset, offset+length) of `buffer`.
+-// Caller holds fLock.
+-IOReturn
+-IOVirtIOBlock::submitOne(uint32_t type, uint64_t sector,
+-                      IOMemoryDescriptor *buffer, UInt64 offset, UInt64 length,
+-                      bool deviceWrites)
++void
++IOVirtIOBlock::putRequest(VirtIOBlkRequest *request)
+ {
+-    VirtIOChainEntry entries[kMaxDataDesc + 2] = {};
+-    unsigned count = 0;
++    request->next = fFreeRequests;
++    fFreeRequests = request;
++    IOLockWakeup(fLock, &fFreeRequests, true);
++}
+ 
+-    fReqHdr->type     = OSSwapHostToLittleInt32(type);
+-    fReqHdr->reserved = 0;
+-    fReqHdr->sector   = OSSwapHostToLittleInt64(sector);
+-    *fReqStatus       = 0xff;   // so a device that writes nothing is not "OK"
++void
++IOVirtIOBlock::startRequest(VirtIOBlkRequest *request)
++{
++    bool idle = fFreeSlots == ~0ULL >> (64 - kSlots);
++
++    request->next = NULL;
++    request->queued = true;
++    *fPendingTail = request;
++    fPendingTail = &request->next;
++    pump();
++    if (idle)
++        fTimer->setTimeoutMS(fUseInterrupts ? kWatchdogMs : 1);
++}
+ 
+-    entries[count].addr  = fReqHdrPhys;
+-    entries[count].len   = sizeof(VirtIOBlkReqHdr);
+-    entries[count].write = false;
+-    count++;
++// Sends as much of the request as fits one chain. False when the queue is full.
++bool
++IOVirtIOBlock::submitPart(VirtIOBlkRequest *request)
++{
++    VirtIOChainEntry entries[kMaxDirect + 2] = {};
++    unsigned count = 0;
+ 
+-    UInt64 done = 0;
+-    while (done < length) {
+-        IOByteCount seglen = 0;
+-        addr64_t phys = buffer->getPhysicalSegment(offset + done, &seglen, 0);
+-        if (!phys || seglen == 0)
+-            return kIOReturnVMError;
+-        if (seglen > length - done)
+-            seglen = length - done;
+-        if (count >= kMaxDataDesc + 1)
+-            return kIOReturnNoResources;   // caller splits; see readWrite
+-
+-        entries[count].addr  = phys;
+-        entries[count].len   = (uint32_t)seglen;
+-        entries[count].write = deviceWrites;
++    if (fFreeSlots == 0)
++        return false;
++    unsigned index = (unsigned)__builtin_ctzll(fFreeSlots);
++    Slot *slot = (Slot *)((uint8_t *)fSlotMem->getBytesNoCopy() + index * PAGE_SIZE);
++    uint64_t phys = fSlotPhys + index * PAGE_SIZE;
++
++    auto add = [&](uint64_t addr, uint32_t len, bool write) {
++        if (fIndirect) {
++            slot->table[count].addr  = addr;
++            slot->table[count].len   = len;
++            slot->table[count].flags = (write ? VRING_DESC_F_WRITE : 0) | VRING_DESC_F_NEXT;
++            slot->table[count].next  = (uint16_t)(count + 1);
++        } else {
++            entries[count].addr  = addr;
++            entries[count].len   = len;
++            entries[count].write = write;
++        }
+         count++;
+-        done += seglen;
++    };
++
++    slot->header.type     = OSSwapHostToLittleInt32(request->type);
++    slot->header.reserved = 0;
++    slot->header.sector   = OSSwapHostToLittleInt64(request->sector + request->submitted / 512);
++    slot->status          = 0xff;   // so a device that writes nothing is not "OK"
++    add(phys + offsetof(Slot, header), sizeof(slot->header), false);
++
++    uint64_t at = request->submitted, end = at;     // end of the last whole block
++    unsigned whole = count;
++    uint32_t tail = 0;
++    while (at < request->length && count <= fMaxData) {
++        IOByteCount seglen = 0;
++        addr64_t segment = request->buffer->getPhysicalSegment(at, &seglen, 0);
++        if (!segment || seglen == 0) {
++            request->result = kIOReturnVMError;
++            return true;
++        }
++        if (seglen > request->length - at)
++            seglen = request->length - at;
++        if (seglen > 0x400000)
++            seglen = 0x400000;
++        add(segment, (uint32_t)seglen, request->type == kVirtIOBlkTypeIn);
++        at += seglen;
++        uint64_t rest = (at - request->submitted) % fBlockSize;
++        if (rest < seglen) {
++            end = at - rest;
++            whole = count;
++            tail = (uint32_t)(seglen - rest);
++        }
++    }
++    if (request->length != 0) {
++        if (end == request->submitted) {
++            request->result = kIOReturnNoResources;
++            return true;
++        }
++        count = whole;
++        if (fIndirect)
++            slot->table[count - 1].len = tail;
++        else
++            entries[count - 1].len = tail;
+     }
++    add(phys + offsetof(Slot, status), 1, true);
++
++    if (fIndirect) {
++        slot->table[count - 1].flags = VRING_DESC_F_WRITE;
++        slot->table[count - 1].next = 0;
++        entries[0].addr     = phys + offsetof(Slot, table);
++        entries[0].len      = (uint32_t)(count * sizeof(VRingDesc));
++        entries[0].write    = false;
++        entries[0].indirect = true;
++        count = 1;
++    }
++    int head = fTransport.addDescChainFree(&fQueue, entries, count);
++    if (head < 0)
++        return false;
+ 
+-    entries[count].addr  = fReqStatusPhys;
+-    entries[count].len   = 1;
+-    entries[count].write = true;
+-    count++;
++    fHeadSlot[head] = (uint8_t)index;
++    fSlotRequest[index] = request;
++    fFreeSlots &= ~(1ULL << index);
++    request->submitted = end;
++    request->parts++;
++    return true;
++}
+ 
+-    fTransport.addDescChain(&fQueue, entries, count);
+-    fTransport.notify(&fQueue);
++void
++IOVirtIOBlock::pump()
++{
++    VirtIOBlkRequest *failed = NULL;
++    bool sent = false;
++
++    while (fPending) {
++        VirtIOBlkRequest *request = fPending;
++        bool more = request->result == kIOReturnSuccess;
++
++        if (more) {
++            unsigned parts = request->parts;
++            if (!submitPart(request))
++                break;
++            sent |= request->parts != parts;
++            more = request->result == kIOReturnSuccess && request->submitted < request->length;
++        }
++        if (more)
++            continue;
++        fPending = request->next;
++        if (!fPending)
++            fPendingTail = &fPending;
++        request->next = NULL;
++        request->queued = false;
++        // nothing of it is at the device, so no interrupt will end it
++        if (request->parts == 0) {
++            request->next = failed;
++            failed = request;
++        }
++    }
++    if (sent)
++        fTransport.notify(&fQueue);
++    if (failed) {
++        IOLockUnlock(fLock);
++        complete(failed);
++        IOLockLock(fLock);
++    }
++}
+ 
+-    if (!waitForCompletion()) {
+-        IOLog("IOVirtIOBlock: request type %u sector %llu timed out\n",
+-              type, sector);
+-        return kIOReturnTimeout;
++unsigned
++IOVirtIOBlock::reap(VirtIOBlkRequest **over)
++{
++    VirtIOBlkRequest **tail = over;
++    uint16_t head = 0;
++    unsigned count = 0;
++
++    while (*tail)
++        tail = &(*tail)->next;
++    for (; fTransport.pollForCompletion(&fQueue, 0, NULL, &head); count++) {
++        if (head >= fQueue.queueSize)
++            continue;
++        unsigned index = fHeadSlot[head];
++        Slot *slot = (Slot *)((uint8_t *)fSlotMem->getBytesNoCopy() + index * PAGE_SIZE);
++        VirtIOBlkRequest *request = fSlotRequest[index];
++
++        fTransport.freeDescChain(&fQueue, head);
++        fSlotRequest[index] = NULL;
++        fFreeSlots |= 1ULL << index;
++        if (!request)
++            continue;
++        if (slot->status != kVirtIOBlkStatusOK) {
++            IOLog("IOVirtIOBlock: request type %u sector %llu status %u\n",
++                  request->type, request->sector, slot->status);
++            request->result = slot->status == kVirtIOBlkStatusUnsupp ? kIOReturnUnsupported
++                                                                     : kIOReturnIOError;
++        }
++        // one that is still pending is taken off by pump()
++        if (--request->parts == 0 && !request->queued) {
++            request->next = NULL;
++            *tail = request;
++            tail = &request->next;
++        }
+     }
++    return count;
++}
+ 
+-    uint8_t status = *fReqStatus;
+-    if (status != kVirtIOBlkStatusOK) {
+-        IOLog("IOVirtIOBlock: request type %u sector %llu status %u\n",
+-              type, sector, status);
+-        return status == kVirtIOBlkStatusUnsupp ? kIOReturnUnsupported
+-                                                : kIOReturnIOError;
++// without fLock: completions may start new transfers
++void
++IOVirtIOBlock::complete(VirtIOBlkRequest *over)
++{
++    while (over) {
++        VirtIOBlkRequest *request = over;
++        over = request->next;
++
++        if (request->waited) {
++            IOLockLock(fLock);
++            request->done = true;
++            IOLockWakeup(fLock, request, false);
++            IOLockUnlock(fLock);
++            continue;
++        }
++        IOStorageCompletion completion = request->completion;
++        IOReturn result = request->result;
++        uint64_t length = request->length;
++
++        request->buffer->complete();
++        request->buffer->release();
++        IOLockLock(fLock);
++        putRequest(request);
++        IOLockUnlock(fLock);
++        IOStorage::complete(&completion, result, result == kIOReturnSuccess ? length : 0);
+     }
+-    return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+ IOVirtIOBlock::readWrite(bool write, UInt64 block, UInt64 nblks,
+-                         IOMemoryDescriptor *buffer)
++                         IOMemoryDescriptor *buffer, IOStorageCompletion *completion)
+ {
+     if (!buffer || nblks == 0)
+         return kIOReturnBadArgument;
+-    if (block + nblks > fBlockCount)
++    if (block >= fBlockCount || nblks > fBlockCount - block)
+         return kIOReturnBadArgument;
+     if (write && fReadOnly)
+         return kIOReturnNotWritable;
+ 
+-    const UInt64 sectorsPerBlock = fBlockSize / 512;
+-    IOReturn ret = kIOReturnSuccess;
+-
+     IOLockLock(fLock);
+-
+-    UInt64 blockDone = 0;
+-    UInt64 chunkBlocks = nblks;
+-    while (blockDone < nblks) {
+-        UInt64 remain = nblks - blockDone;
+-        if (chunkBlocks > remain)
+-            chunkBlocks = remain;
+-
+-        UInt64 offset = blockDone * fBlockSize;
+-        UInt64 length = chunkBlocks * fBlockSize;
+-
+-        ret = submit(write ? kVirtIOBlkTypeOut : kVirtIOBlkTypeIn,
+-                     (block + blockDone) * sectorsPerBlock,
+-                     buffer, offset, length, !write);
+-
+-        if (ret == kIOReturnNoResources && chunkBlocks > 1) {
+-            chunkBlocks /= 2;   // too fragmented; try a smaller piece
+-            continue;
+-        }
+-        if (ret != kIOReturnSuccess)
+-            break;
+-
+-        blockDone += chunkBlocks;
+-    }
+-
++    VirtIOBlkRequest *request = takeRequest();
++    buffer->retain();
++    request->buffer = buffer;
++    if (completion)
++        request->completion = *completion;
++    request->type   = write ? kVirtIOBlkTypeOut : kVirtIOBlkTypeIn;
++    request->sector = block * (fBlockSize / 512);
++    request->length = nblks * fBlockSize;
++    startRequest(request);
+     IOLockUnlock(fLock);
+-    return ret;
++    return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+@@ -419,7 +563,14 @@ IOVirtIOBlock::flush()
+         return kIOReturnSuccess;   // device has no volatile write cache
+ 
+     IOLockLock(fLock);
+-    IOReturn ret = submit(kVirtIOBlkTypeFlush, 0, NULL, 0, 0, false);
++    VirtIOBlkRequest *request = takeRequest();
++    request->type   = kVirtIOBlkTypeFlush;
++    request->waited = true;
++    startRequest(request);
++    while (!request->done)
++        IOLockSleep(fLock, request, THREAD_UNINT);
++    IOReturn result = request->result;
++    putRequest(request);
+     IOLockUnlock(fLock);
+-    return ret;
++    return result;
+ }
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.h b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.h
+index 8c78a1635dbf..573649ce33fa 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.h
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlock.h
+@@ -14,6 +14,8 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/storage/IOStorage.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+ 
+ #include "IOVirtIOTransport.h"
+@@ -42,6 +44,7 @@ enum {
+     kVirtIOBlkFRO       = (1u << 5),
+     kVirtIOBlkFBlkSize  = (1u << 6),
+     kVirtIOBlkFFlush    = (1u << 9),
++    kVirtIOBlkFIndirect = VIRTIO_RING_F_INDIRECT_DESC,
+ };
+ 
+ // Request header, device-readable, at the head of every chain.
+@@ -51,6 +54,22 @@ struct VirtIOBlkReqHdr {
+     uint64_t sector;    // ALWAYS in 512-byte units, independent of blk_size
+ } __attribute__((packed));
+ 
++// one transfer, split into parts when it has more segments than a chain
++struct VirtIOBlkRequest {
++    VirtIOBlkRequest    *next;
++    IOMemoryDescriptor  *buffer;
++    IOStorageCompletion  completion;
++    uint32_t             type;
++    uint64_t             sector;
++    uint64_t             length;
++    uint64_t             submitted;
++    unsigned             parts;     // at the device
++    IOReturn             result;
++    bool                 queued;    // on fPending
++    bool                 waited;    // a thread sleeps on this and frees it
++    bool                 done;
++};
++
+ class IOVirtIOBlock : public IOService
+ {
+     OSDeclareDefaultStructors(IOVirtIOBlock);
+@@ -60,8 +79,9 @@ public:
+     void stop(IOService *provider) override;
+     void free() override;
+ 
++    // the buffer is prepared, and completed once the transfer is over
+     IOReturn readWrite(bool write, UInt64 block, UInt64 nblks,
+-                       IOMemoryDescriptor *buffer);
++                       IOMemoryDescriptor *buffer, IOStorageCompletion *completion);
+     IOReturn flush();
+ 
+     UInt64 blockCount() const { return fBlockCount; }
+@@ -69,38 +89,56 @@ public:
+     bool   isReadOnly() const { return fReadOnly; }
+ 
+ private:
+-    static const unsigned kMaxDataDesc = 32;
++    static const unsigned kSlots       = 64;
++    static const unsigned kRequests    = 256;
++    static const unsigned kMaxDataDesc = 126;
++    static const unsigned kMaxDirect   = 30;    // without indirect descriptors
+     static const unsigned kQueueSize   = 128;
+-    static const unsigned kIOTimeoutMs = 30000;
+-
+-    IOReturn submitOne(uint32_t type, uint64_t sector,
+-                       IOMemoryDescriptor *buffer, UInt64 offset, UInt64 length,
+-                       bool deviceWrites);
+-    IOReturn submit(uint32_t type, uint64_t sector,
+-                    IOMemoryDescriptor *buffer, UInt64 offset, UInt64 length,
+-                    bool deviceWrites);
++    static const unsigned kWatchdogMs  = 1000;
++    static const unsigned kMaxMissed   = 3;
++
++    // what the device reads and writes for one chain, on a page of its own
++    struct Slot {
++        VRingDesc        table[kMaxDataDesc + 2];
++        VirtIOBlkReqHdr  header;
++        volatile uint8_t status;
++    };
++
++    bool setupSlots();
+     bool setupInterrupt();
+-    bool waitForCompletion();
++    VirtIOBlkRequest *takeRequest();
++    void putRequest(VirtIOBlkRequest *request);
++    void startRequest(VirtIOBlkRequest *request);
++    bool submitPart(VirtIOBlkRequest *request);
++    void pump();
++    unsigned reap(VirtIOBlkRequest **over);
++    void complete(VirtIOBlkRequest *over);
+     void interruptOccurred(IOInterruptEventSource *source, int count);
++    void timerFired(IOTimerEventSource *source);
+ 
+     IOPCIDevice        *fPCIDevice;
+     IOVirtIOTransport   fTransport;
+     VirtQueue           fQueue;
+     IOLock             *fLock;
+ 
+-    // the queue interrupt wakes a request waiting on fLock, polling covers a device without one
+     IOWorkLoop             *fWorkLoop;
+     IOInterruptEventSource *fInterruptSource;
++    IOTimerEventSource     *fTimer;         // finds completions whose interrupt never came
+     bool                    fUseInterrupts;
+-    bool                    fInFlight;      // a request owns the shared header and status byte
+-
+-    // Header and status live in one small contiguous allocation so a request
+-    // costs no per-I/O allocation.
+-    IOBufferMemoryDescriptor *fReqBuf;
+-    VirtIOBlkReqHdr    *fReqHdr;
+-    volatile uint8_t   *fReqStatus;
+-    uint64_t            fReqHdrPhys;
+-    uint64_t            fReqStatusPhys;
++    unsigned                fMissed;        // timeouts in a row that found completions
++
++    IOBufferMemoryDescriptor *fSlotMem;
++    uint64_t            fSlotPhys;
++    uint64_t            fFreeSlots;
++    VirtIOBlkRequest   *fSlotRequest[kSlots];
++    uint8_t             fHeadSlot[kQueueSize];
++    unsigned            fMaxData;
++    bool                fIndirect;
++
++    VirtIOBlkRequest   *fRequests;
++    VirtIOBlkRequest   *fFreeRequests;
++    VirtIOBlkRequest   *fPending;           // not completely at the device yet, in order
++    VirtIOBlkRequest  **fPendingTail;
+ 
+     IOVirtIOBlockDisk  *fDisk;
+     UInt64              fBlockCount;   // in fBlockSize units
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlockDisk.cpp b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlockDisk.cpp
+index c4d652f92d73..dc46c01acf13 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlockDisk.cpp
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOBlock/IOVirtIOBlockDisk.cpp
+@@ -73,12 +73,10 @@ IOVirtIOBlockDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer,
+     if (prep != kIOReturnSuccess)
+         return prep;
+ 
+-    // the request ran, so its outcome (a device timeout included) goes through the completion
+-    IOReturn ret = fController->readWrite(write, block, nblks, buffer);
+-    buffer->complete();
+-    IOStorage::complete(completion, ret,
+-        ret == kIOReturnSuccess ? nblks * fController->blockSize() : 0);
+-    return kIOReturnSuccess;
++    IOReturn ret = fController->readWrite(write, block, nblks, buffer, completion);
++    if (ret != kIOReturnSuccess)
++        buffer->complete();
++    return ret;
+ }
+ 
+ IOReturn
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.cpp b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.cpp
+index d2d839802659..57e319133cde 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.cpp
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.cpp
+@@ -76,6 +76,7 @@ enum {
+     VIRTIO_GPU_CMD_GET_CAPSET            = 0x0109,
+     VIRTIO_GPU_CMD_GET_EDID              = 0x010a,
+     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB  = 0x010c,
++    VIRTIO_GPU_CMD_SET_SCANOUT_BLOB      = 0x010d,
+     VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB     = 0x0208,
+     VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB   = 0x0209,
+ 
+@@ -120,7 +121,10 @@ enum {
+     VIRTIO_GPU_CAPSET_VENUS  = 4,
+ };
+ 
+-enum { VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM = 1 };
++enum {
++    VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM = 1,
++    VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM = 2,
++};
+ 
+ enum {
+     kGpuCfgEventsRead   = 0,
+@@ -177,6 +181,14 @@ struct VGpuSetScanout {
+     uint32_t scanout_id, resource_id;
+ };
+ 
++struct VGpuSetScanoutBlob {
++    VGpuCtrlHdr hdr;
++    VGpuRect r;
++    uint32_t scanout_id, resource_id;
++    uint32_t width, height, format, padding;
++    uint32_t strides[4], offsets[4];
++};
++
+ struct VGpuTransferToHost2D {
+     VGpuCtrlHdr hdr;
+     VGpuRect r;
+@@ -771,6 +783,29 @@ IOVirtIOGPU::gpuSetScanout(uint32_t scanoutId, uint32_t resourceId, uint32_t wid
+            resp.type == VIRTIO_GPU_RESP_OK_NODATA;
+ }
+ 
++bool
++IOVirtIOGPU::gpuSetScanoutBlob(uint32_t scanoutId, const ScanoutBlob &blob, uint32_t width, uint32_t height)
++{
++    VGpuSetScanoutBlob req; bzero(&req, sizeof(req));
++    req.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
++    req.r.width = width;
++    req.r.height = height;
++    req.scanout_id = scanoutId;
++    req.resource_id = blob.resId;
++    req.width = width;
++    req.height = height;
++    req.format = blob.format;
++    req.strides[0] = blob.stride;
++
++    VGpuCtrlHdr resp; bzero(&resp, sizeof(resp));
++    bool ok = sendCommand(&req, sizeof(req), &resp, sizeof(resp)) &&
++              resp.type == VIRTIO_GPU_RESP_OK_NODATA;
++    if (!ok)
++        IOLog("IOVirtIOGPU: SET_SCANOUT_BLOB res=%u %ux%u fmt=%u stride=%u resp=0x%x\n",
++              blob.resId, width, height, blob.format, blob.stride, resp.type);
++    return ok;
++}
++
+ bool
+ IOVirtIOGPU::gpuFlushSurface(uint32_t resourceId, uint32_t x, uint32_t y,
+                              uint32_t width, uint32_t height)
+@@ -964,6 +999,9 @@ IOVirtIOGPU::gpuTransferToHost2D(uint32_t resourceId, uint32_t x, uint32_t y,
+     req.r.width = width;
+     req.r.height = height;
+     req.resource_id = resourceId;
++    // where the first row starts in the backing, this framebuffer's is as wide as its pitch
++    if (resourceId == fResourceId)
++        req.offset = (uint64_t)y * fPitch + (uint64_t)x * 4;
+ 
+     VGpuCtrlHdr resp; bzero(&resp, sizeof(resp));
+     return sendCommand(&req, sizeof(req), &resp, sizeof(resp)) &&
+@@ -1158,10 +1196,14 @@ IOVirtIOGPU::restoreConsole()
+ 
+     if (gpuSetScanout(0, fResourceId, fWidth, fHeight)) {
+         IOLockLock(fCtrlLock);
++        uint32_t oldBlob = fScanoutBlob.resId;
++        fScanoutBlob = {};
+         fScanoutResourceId = fResourceId;
+         fScanoutWidth = fWidth;
+         fScanoutHeight = fHeight;
+         IOLockUnlock(fCtrlLock);
++        if (oldBlob != 0)
++            blobRelease(oldBlob);
+     }
+ 
+     PE_Video video;
+@@ -2071,6 +2113,120 @@ IOVirtIOGPU::blobDropExports(const void *owner)
+     }
+ }
+ 
++OSDefineMetaClassAndStructors(IOVirtIOGPUShare, OSObject)
++
++void
++IOVirtIOGPUShare::free()
++{
++    if (fGPU) {
++        fGPU->blobDropExports(this);
++        fGPU->blobRelease(fResId);
++        fGPU->release();
++    }
++    OSObject::free();
++}
++
++IOReturn
++IOVirtIOGPU::scanoutBlob(const ScanoutBlobRequest *req)
++{
++    if (!req || !fVenusOK || !(fFeatures & VIRTIO_GPU_F_RESOURCE_BLOB))
++        return kIOReturnUnsupported;
++    IOLockLock(fCtrlLock);
++    bool blocked = fConsoleRestored || fModeChanging || req->width == 0 || req->height == 0 ||
++                   req->width > fWidth || req->height > fHeight || req->stride / 4 < req->width;
++    bool shown = fScanoutResourceId == fScanoutBlob.resId && fScanoutWidth == req->width &&
++                 fScanoutHeight == req->height && fScanoutBlob.stride == req->stride;
++    uint32_t shownRes = shown ? fScanoutBlob.resId : 0;
++    IOLockUnlock(fCtrlLock);
++    if (blocked)
++        return kIOReturnNotReady;
++
++    ScanoutBlob blob = { 0, req->stride, req->format == kScanoutOpaque ? VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
++                                                                      : VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM };
++    uint32_t blobMem = 0, blobFlags = 0;
++    uint64_t size = 0;
++    if (!blobImport(req->token, &blob.resId, &blobMem, &blobFlags, &size))
++        return kIOReturnNotFound;
++    // from here the import is either the scanout's or released
++    if ((uint64_t)req->stride * req->height > size) {
++        blobRelease(blob.resId);
++        return kIOReturnBadArgument;
++    }
++    if (blob.resId == shownRes) {
++        bool ok = gpuResourceFlush(blob.resId, 0, 0, req->width, req->height);
++        blobRelease(blob.resId);
++        return ok ? kIOReturnSuccess : kIOReturnError;
++    }
++    bool ok = gpuSetScanoutBlob(0, blob, req->width, req->height);
++    if (!ok && blob.format != VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM) {
++        blob.format = VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
++        ok = gpuSetScanoutBlob(0, blob, req->width, req->height);
++    }
++    if (!ok) {
++        blobRelease(blob.resId);
++        return kIOReturnError;
++    }
++    gpuResourceFlush(blob.resId, 0, 0, req->width, req->height);
++
++    IOLockLock(fCtrlLock);
++    bool tookOver = !fNativePresent;
++    uint32_t old = fScanoutBlob.resId;
++    fScanoutBlob = blob;
++    fScanoutResourceId = blob.resId;
++    fScanoutWidth = req->width;
++    fScanoutHeight = req->height;
++    fNativePresent = true;
++    fPresentPending = false;
++    IOLockUnlock(fCtrlLock);
++    if (old != 0)
++        blobRelease(old);
++    if (tookOver) {
++        setConsoleDrawing(false);
++        IOLog("IOVirtIOGPU: showing GPU memory, %ux%u stride %u format %u\n", req->width, req->height, blob.stride,
++              blob.format);
++    }
++    return kIOReturnSuccess;
++}
++
++IOReturn
++IOVirtIOGPU::shareMemory(SharedMemory *shared, IOMemoryDescriptor **memory, OSObject **owner)
++{
++    uint32_t resId, blobMem, blobFlags;
++    uint64_t token = 0;
++
++    if (!blobImport(shared->token, &resId, &blobMem, &blobFlags, &shared->size))
++        return kIOReturnNotFound;
++    IOVirtIOGPUShare *share = OSTypeAlloc(IOVirtIOGPUShare);
++    if (!share || !share->init()) {
++        OSSafeReleaseNULL(share);
++        blobRelease(resId);
++        return kIOReturnNoMemory;
++    }
++    retain();
++    share->fGPU = this;
++    share->fResId = resId;
++    IOMemoryDescriptor *window = blobMap(resId, NULL) ? blobWindow(resId, NULL) : NULL;
++    if (!window || !blobExport(resId, share, &token)) {
++        OSSafeReleaseNULL(window);
++        share->release();
++        return kIOReturnNoResources;
++    }
++    shared->token = token;
++    *memory = window;
++    *owner = share;
++    return kIOReturnSuccess;
++}
++
++IOReturn
++IOVirtIOGPU::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
++{
++    if (name && name->isEqualTo("PDScanoutBlob"))
++        return scanoutBlob((const ScanoutBlobRequest *)p1);
++    if (name && name->isEqualTo("PDShareMemory"))
++        return shareMemory((SharedMemory *)p1, (IOMemoryDescriptor **)p2, (OSObject **)p3);
++    return super::callPlatformFunction(name, wait, p1, p2, p3, p4);
++}
++
+ uint32_t
+ IOVirtIOGPU::allocContextId()
+ {
+@@ -2130,7 +2286,9 @@ IOVirtIOGPU::checkDisplayEvents()
+     DEBUG("display event: re-pointing scanout 0 at resource %u (%ux%u)\n",
+           fScanoutResourceId, width, height);
+ 
+-    if (!gpuSetScanout(0, fScanoutResourceId, width, height)) {
++    bool ok = fScanoutResourceId == fScanoutBlob.resId ? gpuSetScanoutBlob(0, fScanoutBlob, width, height)
++                                                       : gpuSetScanout(0, fScanoutResourceId, width, height);
++    if (!ok) {
+         DEBUG("display event: SET_SCANOUT failed\n");
+         return;
+     }
+@@ -2140,6 +2298,71 @@ IOVirtIOGPU::checkDisplayEvents()
+     gpuResourceFlush(fScanoutResourceId, 0, 0, width, height);
+ }
+ 
++void
++IOVirtIOGPU::refreshCallback(thread_call_param_t param, thread_call_param_t)
++{
++    IOVirtIOGPU *self = (IOVirtIOGPU *)param;
++    uint64_t now = mach_absolute_time();
++
++    if (!self->fRefreshOn)
++        return;
++    self->fRefreshProc(self->fRefreshTarget, self->fRefreshRef);
++    // the next point of the grid, however late this call is
++    self->fRefreshNext = (MAX(now, self->fRefreshNext) / self->fRefreshPeriod + 1) * self->fRefreshPeriod;
++    thread_call_enter_delayed(self->fRefreshCall, self->fRefreshNext);
++}
++
++IOReturn
++IOVirtIOGPU::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interrupt)
++{
++    if (type != kIOFBVBLInterruptType)
++        return super::registerForInterruptType(type, proc, target, ref, interrupt);
++    if (fRefreshCall != NULL)
++        return kIOReturnBusy;
++    fRefreshCall = thread_call_allocate_with_priority(refreshCallback, this, THREAD_CALL_PRIORITY_KERNEL_HIGH);
++    if (fRefreshCall == NULL)
++        return kIOReturnNoMemory;
++    fRefreshProc = proc;
++    fRefreshTarget = target;
++    fRefreshRef = ref;
++    clock_interval_to_absolutetime_interval(NSEC_PER_SEC / kRefreshHz, 1, &fRefreshPeriod);
++    *interrupt = &fRefreshCall;
++    return setInterruptState(&fRefreshCall, kEnabledInterruptState);
++}
++
++IOReturn
++IOVirtIOGPU::setInterruptState(void *interrupt, UInt32 state)
++{
++    if (interrupt != &fRefreshCall)
++        return super::setInterruptState(interrupt, state);
++    bool on = state == kEnabledInterruptState;
++    if (on && !fRefreshOn) {
++        fRefreshOn = true;
++        // on the grid the accelerator answers on
++        fRefreshNext = mach_absolute_time() / fRefreshPeriod * fRefreshPeriod + fRefreshPeriod;
++        thread_call_enter_delayed(fRefreshCall, fRefreshNext);
++    }
++    if (!on)
++        fRefreshOn = false;
++    return kIOReturnSuccess;
++}
++
++IOReturn
++IOVirtIOGPU::unregisterInterrupt(void *interrupt)
++{
++    if (interrupt != &fRefreshCall)
++        return super::unregisterInterrupt(interrupt);
++    fRefreshOn = false;
++    if (fRefreshCall != NULL) {
++        // twice: a call under way may have set the next one
++        thread_call_cancel_wait(fRefreshCall);
++        thread_call_cancel_wait(fRefreshCall);
++        thread_call_free(fRefreshCall);
++        fRefreshCall = NULL;
++    }
++    return kIOReturnSuccess;
++}
++
+ void
+ IOVirtIOGPU::flushCallback(thread_call_param_t self, thread_call_param_t)
+ {
+@@ -2165,6 +2388,42 @@ IOVirtIOGPU::armFlush()
+     thread_call_enter_delayed(fFlushCall, deadline);
+ }
+ 
++// the rows written since the last call, found against a copy: a full picture every time would keep the host busy.
++// without memory for the copy every row counts as changed
++bool
++IOVirtIOGPU::changedRows(uint32_t *first, uint32_t *rows)
++{
++    size_t bytes = (size_t)fPitch * fHeight;
++    const uint8_t *now = (const uint8_t *)fFbBase;
++    uint32_t top = fHeight, bottom = 0;
++
++    if (fSeen == NULL || fSeenBase != fFbBase || fSeenBytes != bytes) {
++        if (fSeen != NULL)
++            IOFree(fSeen, fSeenBytes);
++        fSeen = (uint8_t *)IOMalloc(bytes);
++        fSeenBase = fFbBase;
++        fSeenBytes = bytes;
++        if (fSeen != NULL)
++            memcpy(fSeen, now, bytes);
++        return true;
++    }
++    for (uint32_t y = 0; y < fHeight; y++) {
++        size_t at = (size_t)y * fPitch;
++
++        if (memcmp(fSeen + at, now + at, fPitch) == 0)
++            continue;
++        memcpy(fSeen + at, now + at, fPitch);
++        if (top == fHeight)
++            top = y;
++        bottom = y + 1;
++    }
++    if (top >= bottom)
++        return false;
++    *first = top;
++    *rows = bottom - top;
++    return true;
++}
++
+ void
+ IOVirtIOGPU::scheduleFlush()
+ {
+@@ -2200,8 +2459,12 @@ IOVirtIOGPU::scheduleFlush()
+         gpuTransferToHost2D(fResourceId, x1, y1, x2 - x1, y2 - y1);
+         gpuResourceFlush(fResourceId, x1, y1, x2 - x1, y2 - y1);
+     } else if (fFbBase && !nativePresent) {
+-        gpuTransferToHost2D(fResourceId, 0, 0, fWidth, fHeight);
+-        gpuResourceFlush(fResourceId, 0, 0, fWidth, fHeight);
++        uint32_t first = 0, rows = fHeight;
++
++        if (changedRows(&first, &rows)) {
++            gpuTransferToHost2D(fResourceId, 0, first, fWidth, rows);
++            gpuResourceFlush(fResourceId, 0, first, fWidth, rows);
++        }
+     }
+ 
+     IOLockLock(fCtrlLock);
+@@ -2331,12 +2594,12 @@ IOVirtIOGPU::start(IOService *provider)
+     gpuGetDisplayInfo(&fWidth, &fHeight); // best-effort, keep defaults on failure
+     fHostWidth = fWidth;
+     fHostHeight = fHeight;
+-    buildModeList();
+     fPitch = fWidth * 4;
+     fResourceId = 1;
+     fScanoutResourceId = fResourceId;
+     fScanoutWidth = fWidth;
+     fScanoutHeight = fHeight;
++    fScanoutBlob = {};
+ 
+     size_t fbSize = (size_t)fPitch * fHeight;
+     // contiguous: getApertureRange hands IOFramebuffer this as one physical range
+@@ -2369,6 +2632,7 @@ IOVirtIOGPU::start(IOService *provider)
+         gpuProbeVirgl();
+     }
+     probeVenus();
++    buildModeList();
+ 
+     IOPlatformExpert *pe = getPlatform();
+ #if !defined(__arm64__) && !defined(__aarch64__)
+@@ -2472,6 +2736,7 @@ IOVirtIOGPU::stop(IOService *provider)
+     // with the driver.
+     setConsoleDrawing(true);
+ 
++    unregisterInterrupt(&fRefreshCall);
+     if (fFlushCall) {
+         thread_call_cancel(fFlushCall);
+         thread_call_free(fFlushCall);
+@@ -2486,6 +2751,8 @@ IOVirtIOGPU::stop(IOService *provider)
+     OSSafeReleaseNULL(fIrqLoop);
+     fUseIrq = false;
+     if (fFbMem) { fFbMem->release(); fFbMem = NULL; }
++    OSSafeReleaseNULL(fOldFbMem);
++    if (fSeen) { IOFree(fSeen, fSeenBytes); fSeen = NULL; }
+     for (unsigned i = 0; i < fSlotCount; i++) {
+         if (fSlots[i].payload) { fSlots[i].payload->release(); fSlots[i].payload = NULL; }
+         if (fSlots[i].mem) { fSlots[i].mem->release(); fSlots[i].mem = NULL; }
+@@ -2527,23 +2794,6 @@ IOReturn
+ IOVirtIOGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                            IOUserClient **handler)
+ {
+-    /* Type 0 is the normal framebuffer connection. The inherited
+-     * IOFramebufferUserClient assumes a firmware-style controller and faults
+-     * during IOServiceOpen for this PCI-backed framebuffer. */
+-    if (type == 0) {
+-        IOVirtIOGPUUserClient *uc = IOVirtIOGPUUserClient::withOwner(
+-            this, owningTask, true);
+-        if (!uc)
+-            return kIOReturnNoMemory;
+-        if (!uc->attach(this) || !uc->start(this)) {
+-            uc->detach(this);
+-            uc->release();
+-            return kIOReturnError;
+-        }
+-        *handler = uc;
+-        return kIOReturnSuccess;
+-    }
+-
+     // the flip pair a compositor draws into, as PDDRMFramebuffer offers it
+     if (type == kIOVirtIOGPUPresenterType) {
+         IOVirtIOGPUPresenter *pc = IOVirtIOGPUPresenter::withScanout(this, 0, owningTask, securityID, type);
+@@ -2630,17 +2880,17 @@ IOVirtIOGPU::buildModeList()
+         { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 },
+         { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
+     };
+-    // a virtual display can scan out any size, the limit only keeps the framebuffer allocation sane
+-    uint32_t maxW = 3840, maxH = 2160;
++    // the window server keeps its pictures in the host visible window, a mode it cannot draw leaves the screen black
++    const uint64_t maxFrame = fVenusOK ? fHostmemSize / kFramesInHostWindow : UINT64_MAX;
+     bool haveHost = false;
+ 
+     fModeCount = 0;
+     for (unsigned i = 0; i < sizeof(standard) / sizeof(standard[0]) && fModeCount < kMaxDisplayModes; i++) {
+-        if (standard[i].width > maxW || standard[i].height > maxH)
++        bool isHost = standard[i].width == fHostWidth && standard[i].height == fHostHeight;
++        if (!isHost && (uint64_t)standard[i].width * standard[i].height * 4 > maxFrame)
+             continue;
+         fModes[fModeCount++] = standard[i];
+-        if (standard[i].width == fHostWidth && standard[i].height == fHostHeight)
+-            haveHost = true;
++        haveHost |= isHost;
+     }
+     if (!haveHost && fHostWidth && fHostHeight && fModeCount < kMaxDisplayModes) {
+         // kept in order of size
+@@ -2697,8 +2947,20 @@ IOVirtIOGPU::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+     uint32_t pitch = width * 4;
+     size_t bytes = (size_t)pitch * height;
+     // contiguous for the aperture, as at start
+-    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
++    IOBufferMemoryDescriptor *mem = NULL;
++
++    for (unsigned i = 0; fOldFbMem && i < fOldFbMem->getCount() && !mem; i++) {
++        IOBufferMemoryDescriptor *old = OSDynamicCast(IOBufferMemoryDescriptor, fOldFbMem->getObject(i));
++
++        if (old && old->getLength() == bytes) {
++            mem = old;
++            mem->retain();
++            fOldFbMem->removeObject(i);
++        }
++    }
++    if (!mem)
++        mem = IOBufferMemoryDescriptor::inTaskWithOptions(
++            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
+ 
+     if (!mem) {
+         DEBUG("no contiguous %ux%u framebuffer for the mode change\n", width, height);
+@@ -2730,6 +2992,7 @@ IOVirtIOGPU::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+ 
+     IOBufferMemoryDescriptor *oldMem = fFbMem;
+     uint32_t oldResource = fResourceId;
++    uint32_t oldBlob = fScanoutBlob.resId;
+ 
+     fFbMem = mem;
+     fFbBase = mem->getBytesNoCopy();
+@@ -2741,7 +3004,10 @@ IOVirtIOGPU::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+     fScanoutResourceId = resourceId;
+     fScanoutWidth = width;
+     fScanoutHeight = height;
++    fScanoutBlob = {};
+     fModeID = mode;
++    if (oldBlob != 0)
++        blobRelease(oldBlob);
+     PDDisplayModesPublish(this);
+     // the flip pair is the old size, the presenter's next flip is refused
+     presenterLost(0);
+@@ -2771,9 +3037,11 @@ IOVirtIOGPU::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+     fModeChanging = false;
+     IOLockUnlock(fCtrlLock);
+ 
+-    // a client that mapped the old framebuffer keeps it alive through its mapping until it remaps
++    // clients map the framebuffer by its physical address, so the old one stays for the next mode of its size
+     gpuResourceUnref(oldResource);
+-    if (oldMem)
++    if (!fOldFbMem)
++        fOldFbMem = OSArray::withCapacity(1);
++    if (oldMem && fOldFbMem && fOldFbMem->setObject(oldMem))
+         oldMem->release();
+     IOLog("IOVirtIOGPU: display mode %d, %ux%u\n", (int)mode, fWidth, fHeight);
+     return kIOReturnSuccess;
+@@ -2810,8 +3078,12 @@ IOVirtIOGPU::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInf
+     bzero(info, sizeof(*info));
+     info->nominalWidth  = width;
+     info->nominalHeight = height;
+-    info->refreshRate   = 30 << 16; // matches the poll-flush interval
++    info->refreshRate   = kRefreshHz << 16;
+     info->maxDepthIndex = kDepth;
++    // lets the window server draw with the GPU
++    info->flags = kDisplayModeAcceleratorBackedFlag | kDisplayModeValidFlag | kDisplayModeSafeFlag;
++    if (width == fHostWidth && height == fHostHeight)
++        info->flags |= kDisplayModeDefaultFlag;
+     return kIOReturnSuccess;
+ }
+ 
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.h b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.h
+index a8275e99a734..642c14499ffd 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.h
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU.h
+@@ -16,8 +16,25 @@
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include "IOVirtIOTransport.h"
+ 
++#define kRefreshHz 60
++#define kFramesInHostWindow 16
++
+ class IOVirtIOGPUDisplay;
+ 
++class IOVirtIOGPU;
++
++// a blob another driver holds
++class IOVirtIOGPUShare : public OSObject
++{
++    OSDeclareDefaultStructors(IOVirtIOGPUShare);
++
++public:
++    IOVirtIOGPU *fGPU;
++    uint32_t     fResId;
++    using OSObject::init;
++    void free() override;
++};
++
+ class IOVirtIOGPU : public IOFramebuffer
+ {
+     OSDeclareDefaultStructors(IOVirtIOGPU);
+@@ -75,6 +92,7 @@ private:
+     // Framebuffer backing storage (guest RAM given to the host as the
+     // scanout resource's backing pages).
+     IOBufferMemoryDescriptor *fFbMem;
++    OSArray *fOldFbMem;
+     void        *fFbBase;
+     uint64_t     fFbPhys;
+     uint32_t     fWidth;
+@@ -83,6 +101,11 @@ private:
+     uint32_t     fResourceId;
+     uint32_t     fScanoutResourceId;
+     uint32_t     fScanoutWidth, fScanoutHeight; // geometry SET_SCANOUT was last given
++    // GPU memory on the screen in place of the framebuffer, resId 0 for none
++    struct ScanoutBlob {
++        uint32_t resId, stride, format;
++    };
++    ScanoutBlob  fScanoutBlob;
+     bool         fNativePresent;
+     bool         fPresentPending;
+     bool         fFlushSettling;  // a present was just shown, one more flush follows it
+@@ -149,6 +172,13 @@ private:
+     uint64_t     fNextFenceId;      // monotonic
+ 
+     thread_call_t fFlushCall;
++    // the refresh the host does not tell about, a timer on a fixed grid
++    thread_call_t fRefreshCall;
++    IOFBInterruptProc fRefreshProc;
++    OSObject *fRefreshTarget;
++    void *fRefreshRef;
++    uint64_t fRefreshNext, fRefreshPeriod;
++    bool fRefreshOn;
+ 
+     // Hardware cursor. The image is a fixed 64x64 BGRA resource whose backing
+     // pages stay attached for the life of the driver, only its contents and
+@@ -181,6 +211,7 @@ private:
+     // a framebuffer for every scanout past the first the host has on, and news of the rest
+     void     updateDisplays();
+     bool     gpuSetScanout(uint32_t scanoutId, uint32_t resourceId, uint32_t width, uint32_t height);
++    bool     gpuSetScanoutBlob(uint32_t scanoutId, const ScanoutBlob &blob, uint32_t width, uint32_t height);
+     bool     gpuTransferToHost2D(uint32_t resourceId, uint32_t x, uint32_t y,
+                                  uint32_t width, uint32_t height);
+     bool     gpuResourceFlush(uint32_t resourceId, uint32_t x, uint32_t y,
+@@ -200,8 +231,14 @@ private:
+     void     checkDisplayEvents();
+ 
+     void     scheduleFlush();
++
++    bool changedRows(uint32_t *first, uint32_t *rows);
++    uint8_t *fSeen;
++    void *fSeenBase;
++    size_t fSeenBytes;
+     void     armFlush();
+     static void flushCallback(thread_call_param_t self, thread_call_param_t);
++    static void refreshCallback(thread_call_param_t self, thread_call_param_t);
+ 
+ public:
+     // a linear B8G8R8X8 resource, for drm dumb buffers among others
+@@ -274,6 +311,22 @@ public:
+                         uint64_t *outSize);
+     void     blobDropExports(const void *owner);
+ 
++    // what other drivers ask for by name. "PDScanoutBlob" ScanoutBlobRequest: the memory token names goes on the
++    // screen. "PDShareMemory" SharedMemory in and out, IOMemoryDescriptor **, OSObject **: the memory and an object
++    // that keeps it and the token given back valid
++    enum { kScanoutOpaque = 2 };
++    struct ScanoutBlobRequest {
++        uint64_t token;
++        uint32_t width, height, stride, format;
++    };
++    struct SharedMemory {
++        uint64_t token, size;
++    };
++    IOReturn scanoutBlob(const ScanoutBlobRequest *req);
++    IOReturn shareMemory(SharedMemory *shared, IOMemoryDescriptor **memory, OSObject **owner);
++    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
++    using IOService::callPlatformFunction;
++
+     bool     hostmemAlloc(uint32_t resId, uint64_t size, uint64_t *outOffset);
+     void     hostmemFree(uint32_t resId);
+     uint64_t hostmemPhys() const { return fHostmemPhys; }
+@@ -328,6 +381,10 @@ public:
+     virtual IOReturn enableController() override;
+     // shutdown and restart give the screen back to the text console
+     virtual IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
++    virtual IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
++                                              void **interrupt) override;
++    virtual IOReturn unregisterInterrupt(void *interrupt) override;
++    virtual IOReturn setInterruptState(void *interrupt, UInt32 state) override;
+ 
+     virtual const char * getPixelFormats() override;
+     virtual IOReturn getCurrentDisplayMode(IODisplayModeID * displayMode,
+diff --git a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPUDisplay.cpp b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPUDisplay.cpp
+index 69356ea07813..40b6e55d1eb6 100644
+--- a/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPUDisplay.cpp
++++ b/src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPUDisplay.cpp
+@@ -308,7 +308,7 @@ IOVirtIOGPUDisplay::getInformationForDisplayMode(IODisplayModeID displayMode,
+     bzero(info, sizeof(*info));
+     info->nominalWidth = fWidth;
+     info->nominalHeight = fHeight;
+-    info->refreshRate = 30 << 16;
++    info->refreshRate = kRefreshHz << 16;
+     info->maxDepthIndex = kDepth;
+     return kIOReturnSuccess;
+ }

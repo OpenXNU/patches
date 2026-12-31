@@ -1,0 +1,855 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenXNU <build@localhost>
+Date: Thu, 31 Dec 2026 18:28:56 +0300
+Subject: [PATCH] Share surfaces between processes and drivers
+
+---
+ .../Graphics/PDIOSurface/IOSurfaceRoot.cpp    | 617 +++++++++++++++---
+ .../Graphics/PDIOSurface/PDIOSurface.h        |  27 +-
+ 2 files changed, 557 insertions(+), 87 deletions(-)
+
+diff --git a/src/Kernel/Extensions/Graphics/PDIOSurface/IOSurfaceRoot.cpp b/src/Kernel/Extensions/Graphics/PDIOSurface/IOSurfaceRoot.cpp
+index f28095619d90..d4bee1d65d53 100644
+--- a/src/Kernel/Extensions/Graphics/PDIOSurface/IOSurfaceRoot.cpp
++++ b/src/Kernel/Extensions/Graphics/PDIOSurface/IOSurfaceRoot.cpp
+@@ -130,7 +130,7 @@ static OSData *sGammaTable;		// set by sel 17, read back by sel 27
+ static uint64_t sPendingSwap;		// submitted at sel 5, not yet reported done
+ static uint64_t sPresentedSwap;		// last swap shown at a vblank
+ static uint32_t sSwapsDone;
+-static uint32_t sSurfaceNext = 16;	// ids start where Apple's did on the reference machine
++static uint32_t sSurfaceNext = PD_SURF_FIRST;	// ids start where Apple's did on the reference machine
+ static uint32_t sSurfaceLive;
+ enum { kPDVsyncHz = 60 };
+ 
+@@ -293,14 +293,29 @@ IOSurfaceRootUserClient::trapDispatch(UInt32 trapIndex, void *p1, void *p2, void
+ 		    (unsigned long long)(uintptr_t)p3, ret);
+ 	return ret;
+ }
+-#define PD_SURF_REGION   0x200000
+ #define PD_SURF_RO_BASE  0x121000
+ #define PD_SURF_RO_SIZE  0xb8
+-#define PD_SURF_RW_BASE  0x125000
++#define PD_SURF_RW_BASE  (PD_SURF_RO_BASE + PD_SURF_MAX * PD_SURF_RO_SIZE)
+ #define PD_SURF_RW_SIZE  0x40
++#define PD_SURF_REGION   round_page(PD_SURF_RW_BASE + PD_SURF_MAX * PD_SURF_RW_SIZE)
+ #define PD_DIRTY_BYTES   0x10000
+ PDSurface sSurfaces[PD_SURF_MAX];
+ 
++// guards the table and every client's holds and mappings
++struct PDSurfaceGuard {
++	static IOLock *sLock;
++	PDSurfaceGuard()
++	{
++		if (sLock == NULL) {
++			IOLock *l = IOLockAlloc();
++			if (!OSCompareAndSwapPtr(NULL, l, (void * volatile *)&sLock)) IOLockFree(l);
++		}
++		IOLockLock(sLock);
++	}
++	~PDSurfaceGuard() { IOLockUnlock(sLock); }
++};
++IOLock *PDSurfaceGuard::sLock;
++
+ // pixel format of a live surface, 0 when there is none
+ uint32_t
+ pdSurfFormat(uint32_t sid)
+@@ -337,6 +352,53 @@ pdSurfRegionAddress(IOSurfaceRootUserClient *uc, task_t task, IOMemoryMap **slot
+ 	return *slot != NULL ? (*slot)->getAddress() : 0;
+ }
+ 
++static uint64_t
++pdDictNumber(OSDictionary *d, const char *key, uint64_t dflt)
++{
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(key)) : NULL;
++
++	return n != NULL ? n->unsigned64BitValue() : dflt;
++}
++
++#define PD_SURF_PLANES      4
++#define PD_SURF_PLANE_BASE  0x88
++#define PD_SURF_PLANE_SIZE  0x98
++struct PDPlane {
++	uint64_t width, height, reserved, offset, bytesPerRow, size;
++	uint16_t bytesPerElement;
++	uint8_t elementWidth, elementHeight;
++};
++
++// The planes of a creation dictionary, with what it leaves out filled in. *end is the first
++// byte after them
++static uint32_t
++pdSurfPlanes(OSDictionary *props, PDPlane *planes, uint64_t *end)
++{
++	OSArray *info = props ? OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo")) : NULL;
++	uint32_t count = info != NULL ? min(info->getCount(), PD_SURF_PLANES) : 0;
++
++	*end = 0;
++	bzero(planes, PD_SURF_PLANES * sizeof(*planes));
++	for (uint32_t i = 0; i < count; i++) {
++		OSDictionary *d = OSDynamicCast(OSDictionary, info->getObject(i));
++		PDPlane *p = &planes[i];
++
++		p->width = pdDictNumber(d, "IOSurfacePlaneWidth", 0);
++		p->height = pdDictNumber(d, "IOSurfacePlaneHeight", 0);
++		p->bytesPerElement = (uint16_t)pdDictNumber(d, "IOSurfacePlaneBytesPerElement", 1);
++		p->elementWidth = (uint8_t)pdDictNumber(d, "IOSurfacePlaneElementWidth", 1);
++		p->elementHeight = (uint8_t)pdDictNumber(d, "IOSurfacePlaneElementHeight", 1);
++		p->bytesPerRow = pdDictNumber(d, "IOSurfacePlaneBytesPerRow", (p->width * p->bytesPerElement + 63) & ~63ULL);
++		p->offset = pdDictNumber(d, "IOSurfacePlaneOffset", (*end + 63) & ~63ULL);
++		p->size = pdDictNumber(d, "IOSurfacePlaneSize", p->bytesPerRow * p->height);
++		if (p->offset > UINT32_MAX || p->size > UINT32_MAX) {
++			return 0;
++		}
++		*end = MAX(*end, p->offset + p->size);
++	}
++	return count;
++}
++
+ // The 3176 byte reply for a surface, mapped into this client
+ static IOReturn
+ pdSurfReply(IOSurfaceRootUserClient *uc, task_t task, IOMemoryMap **regionSlot, OSArray **maps,
+@@ -349,7 +411,7 @@ pdSurfReply(IOSurfaceRootUserClient *uc, task_t task, IOMemoryMap **regionSlot,
+ 	if (id >= PD_SURF_MAX || sf->md == NULL || region == 0 || outSize < 0x80) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	map = sf->md->createMappingInTask(task, 0, kIOMapAnywhere);
++	map = (sf->shared ? sf->shared : sf->md)->createMappingInTask(task, 0, kIOMapAnywhere, 0, sf->allocSize);
+ 	if (map == NULL) {
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -379,100 +441,116 @@ pdSurfReply(IOSurfaceRootUserClient *uc, task_t task, IOMemoryMap **regionSlot,
+ 	w[10] = sf->allocSize;
+ 	w[12] = (sf->bytesPerElement & 0xff) | (1ULL << 16) | (1ULL << 24);
+ 	w[15] = 0x0100000000000000ULL | sSurfaceSeed++;
++	if (outSize >= PD_SURF_PLANE_BASE + PD_SURF_PLANES * PD_SURF_PLANE_SIZE) {
++		PDPlane planes[PD_SURF_PLANES];
++		uint64_t end;
++		uint32_t count = pdSurfPlanes(sf->props, planes, &end);
++
++		w[11] = count;
++		for (uint32_t i = 0; i < count; i++) {
++			memcpy(out + PD_SURF_PLANE_BASE + i * PD_SURF_PLANE_SIZE, &planes[i], sizeof(planes[i]));
++		}
++	}
+ 	map->release();
+ 	return kIOReturnSuccess;
+ }
+ 
+-static uint64_t
+-pdDictNumber(OSDictionary *d, const char *key, uint64_t dflt)
++// an id nobody uses, round robin so a just released one is not handed out again at once. 0 when the table is full
++static uint32_t
++pdSurfFreeId(void)
+ {
+-	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(key)) : NULL;
++	static bool sFullLogged;
+ 
+-	return n != NULL ? n->unsigned64BitValue() : dflt;
++	for (uint32_t n = 0; n < PD_SURF_MAX - PD_SURF_FIRST; n++) {
++		uint32_t id = PD_SURF_FIRST + (sSurfaceNext - PD_SURF_FIRST + n) % (PD_SURF_MAX - PD_SURF_FIRST);
++
++		if (sSurfaces[id].md == NULL && sSurfaces[id].refs == 0) {
++			sSurfaceNext = id + 1;
++			return id;
++		}
++	}
++	if (!sFullLogged) {
++		sFullLogged = true;
++		IOLog("PDIOSurface: surface table full, %u live, creates now fail\n", sSurfaceLive);
++	}
++	return 0;
+ }
+ 
+-// create_surface: a binary serialized property dictionary in
+-static IOReturn
+-pdSurfCreate(const uint8_t *in, uint32_t inSize, uint32_t *idOut)
++static void
++pdSurfNameAfterProcess(OSDictionary *props)
+ {
+-	OSString *err = NULL;
+-	OSObject *obj = OSUnserializeXML((const char *)in, inSize, &err);
+-	OSDictionary *d = OSDynamicCast(OSDictionary, obj);
+-	uint32_t id;
+-	PDSurface *sf;
++	char name[24];
+ 
+-	if (d == NULL) {
+-		IOLog("PDIOSurface: IOSurfaceRoot create: cannot unserialize %u bytes (%s)\n", inSize,
+-		    err ? err->getCStringNoCopy() : "no error");
+-		OSSafeReleaseNULL(obj);
+-		OSSafeReleaseNULL(err);
+-		return kIOReturnBadArgument;
++	snprintf(name, sizeof(name), "pid%d", proc_selfpid());
++	OSString *str = OSString::withCString(name);
++	if (str != NULL) {
++		props->setObject("IOSurfaceName", str);
++		str->release();
+ 	}
+-	// a free slot, round robin so a just released id is not handed out again at once
+-	id = 0;
+-	for (uint32_t n = 0; n < PD_SURF_MAX - 16; n++) {
+-		uint32_t at = 16 + (sSurfaceNext - 16 + n) % (PD_SURF_MAX - 16);
++}
+ 
+-		if (sSurfaces[at].md == NULL && sSurfaces[at].refs == 0) {
+-			id = at;
+-			break;
+-		}
+-	}
+-	if (id == 0) {
+-		static bool sFullLogged;
++// a surface with the properties of props, which it keeps
++static IOReturn
++pdSurfCreate(OSDictionary *props, uint32_t *idOut)
++{
++	uint32_t id = pdSurfFreeId();
++	PDSurface *sf = &sSurfaces[id];
++	PDPlane planes[PD_SURF_PLANES];
++	uint64_t planesEnd;
+ 
+-		if (!sFullLogged) {
+-			sFullLogged = true;
+-			IOLog("PDIOSurface: surface table full, %u live, creates now fail\n", sSurfaceLive);
+-		}
+-		obj->release();
++	if (id == 0) {
+ 		return kIOReturnNoResources;
+ 	}
+-	sSurfaceNext = id + 1;
+-	sf = &sSurfaces[id];
+-	sf->width = pdDictNumber(d, "IOSurfaceWidth", 0);
+-	sf->height = pdDictNumber(d, "IOSurfaceHeight", 0);
+-	sf->bytesPerElement = pdDictNumber(d, "IOSurfaceBytesPerElement", 4);
+-	sf->bytesPerRow = pdDictNumber(d, "IOSurfaceBytesPerRow", (sf->width * sf->bytesPerElement + 63) & ~63ULL);
+-	sf->format = pdDictNumber(d, "IOSurfacePixelFormat", 0x42475241);
+-	sf->allocSize = pdDictNumber(d, "IOSurfaceAllocSize", sf->bytesPerRow * sf->height);
+-	sf->allocSize = round_page(sf->allocSize ? sf->allocSize : page_size);
++	pdSurfPlanes(props, planes, &planesEnd);
++	sf->width = pdDictNumber(props, "IOSurfaceWidth", 0);
++	sf->height = pdDictNumber(props, "IOSurfaceHeight", 0);
++	sf->bytesPerElement = pdDictNumber(props, "IOSurfaceBytesPerElement", 4);
++	sf->bytesPerRow = pdDictNumber(props, "IOSurfaceBytesPerRow", (sf->width * sf->bytesPerElement + 63) & ~63ULL);
++	sf->format = pdDictNumber(props, "IOSurfacePixelFormat", kPDFormatBGRA);
++	sf->allocSize = pdDictNumber(props, "IOSurfaceAllocSize", planesEnd ? planesEnd : sf->bytesPerRow * sf->height);
++	sf->allocSize = round_page(MAX(MAX(sf->allocSize, planesEnd), 1));
+ 	sf->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, sf->allocSize, page_size);
+-	// Fresh memory carries whatever was there before (console text showed through once)
+-	if (sf->md != NULL) {
+-		bzero(sf->md->getBytesNoCopy(), sf->md->getLength());
+-	}
+-	OSSafeReleaseNULL(sf->props);
+-	sf->props = d;
+-	d->retain();
+-	d->setObject("IOSurfacePixelSizeCastingAllowed", kOSBooleanTrue);
+-	if (d->getObject("IOSurfaceName") == NULL) {
+-		char name[24];
+-		OSString *str;
+-
+-		snprintf(name, sizeof(name), "pid%d", proc_selfpid());
+-		str = OSString::withCString(name);
+-		if (str != NULL) {
+-			d->setObject("IOSurfaceName", str);
+-			str->release();
+-		}
+-	}
+-	OSSafeReleaseNULL(sf->values);
+ 	sf->values = OSDictionary::withCapacity(4);
+-	obj->release();
+-	if (sf->md == NULL) {
+-		OSSafeReleaseNULL(sf->props);
++	if (sf->md == NULL || sf->values == NULL) {
++		OSSafeReleaseNULL(sf->md);
+ 		OSSafeReleaseNULL(sf->values);
+ 		return kIOReturnNoMemory;
+ 	}
++	// Fresh memory carries whatever was there before (console text showed through once)
+ 	bzero(sf->md->getBytesNoCopy(), sf->allocSize);
++	props->setObject("IOSurfacePixelSizeCastingAllowed", kOSBooleanTrue);
++	if (props->getObject("IOSurfaceName") == NULL) {
++		pdSurfNameAfterProcess(props);
++	}
++	props->retain();
++	sf->props = props;
+ 	sf->refs = 1;
+ 	sSurfaceLive++;
+ 	*idOut = id;
+ 	return kIOReturnSuccess;
+ }
+ 
++// create_surface: a binary serialized property dictionary in
++static IOReturn
++pdSurfCreateSerialized(const uint8_t *in, uint32_t inSize, uint32_t *idOut)
++{
++	OSString *err = NULL;
++	OSObject *obj = OSUnserializeXML((const char *)in, inSize, &err);
++	OSDictionary *props = OSDynamicCast(OSDictionary, obj);
++	IOReturn kr = kIOReturnBadArgument;
++
++	if (props != NULL) {
++		kr = pdSurfCreate(props, idOut);
++	} else {
++		IOLog("PDIOSurface: IOSurfaceRoot create: cannot unserialize %u bytes (%s)\n", inSize,
++		    err ? err->getCStringNoCopy() : "no error");
++	}
++	OSSafeReleaseNULL(obj);
++	OSSafeReleaseNULL(err);
++	return kr;
++}
++
+ // one holder lets go (trap 5): the last one frees the memory. Client mappings hold their
+ // own reference to it, so a task still mapped keeps its pages
+ static void
+@@ -480,9 +558,13 @@ pdSurfRelease(uint32_t id)
+ {
+ 	PDSurface *sf = &sSurfaces[id];
+ 
+-	if (id < 16 || id >= PD_SURF_MAX || sf->md == NULL || sf->refs == 0) return;
++	if (id < PD_SURF_FIRST || id >= PD_SURF_MAX || sf->md == NULL || sf->refs == 0) return;
+ 	if (--sf->refs != 0) return;
+ 
++	OSSafeReleaseNULL(sf->shared);
++	OSSafeReleaseNULL(sf->sharedOwner);
++	sf->sharedToken = sf->sharedSize = 0;
++	sf->writers = 0;
+ 	OSSafeReleaseNULL(sf->md);
+ 	OSSafeReleaseNULL(sf->props);
+ 	OSSafeReleaseNULL(sf->values);
+@@ -490,6 +572,316 @@ pdSurfRelease(uint32_t id)
+ 	sSurfaceLive--;
+ }
+ 
++// {uint32_t width, height, bytesPerRow, format}
++static IOReturn
++pdSurfCreateShape(const uint32_t *shape, uint32_t *idOut)
++{
++	const struct { const char *key; uint32_t value; } fields[] = {
++		{ "IOSurfaceWidth", shape[0] },
++		{ "IOSurfaceHeight", shape[1] },
++		{ "IOSurfaceBytesPerRow", shape[2] },
++		{ "IOSurfacePixelFormat", shape[3] },
++		{ "IOSurfaceBytesPerElement", sizeof(uint32_t) },
++	};
++	const unsigned count = sizeof(fields) / sizeof(fields[0]);
++	OSDictionary *props = OSDictionary::withCapacity(count);
++	IOReturn kr = kIOReturnNoMemory;
++
++	if (props == NULL) {
++		return kr;
++	}
++	for (unsigned i = 0; i < count; i++) {
++		OSNumber *number = OSNumber::withNumber(fields[i].value, 32);
++
++		if (number != NULL) {
++			props->setObject(fields[i].key, number);
++			number->release();
++		}
++	}
++	if (props->getCount() == count) {
++		kr = pdSurfCreate(props, idOut);
++	}
++	props->release();
++	return kr;
++}
++
++static IOReturn
++pdSurfPort(uint32_t id, task_t task, mach_port_name_t *name)
++{
++	OSNumber *number = OSNumber::withNumber(id, 32);
++	IOReturn kr = kIOReturnNoMemory;
++
++	if (number != NULL) {
++		kr = IOUserClient::copyPortNameForObjectInTask(task, number, name);
++		number->release();
++	}
++	return kr;
++}
++
++// Surfaces for other drivers, p1 is the id unless noted:
++//   PDSurfaceCreate   p1 {uint32_t width, height, bytesPerRow, format}, p2 uint32_t *id
++//   PDSurfaceRelease
++//   PDSurfaceMemory   p2 IOMemoryDescriptor **, retained: the memory now behind it
++//   PDSurfaceShared   p2 uint64_t *token, p3 uint64_t *size (may be NULL) of the GPU memory behind it
++//   PDSurfaceWriters  p2 uint32_t *: the clients still drawing it
++//   PDSurfaceShape    p2 uint32_t[4], as for PDSurfaceCreate
++//   PDSurfacePort     p2 task_t, p3 mach_port_name_t *
++IOReturn
++IOSurfaceRoot::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
++{
++	uint32_t id = (uint32_t)(uintptr_t)p1;
++
++	if (name == NULL || strncmp(name->getCStringNoCopy(), "PDSurface", strlen("PDSurface")) != 0) {
++		return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
++	}
++	if (name->isEqualTo("PDSurfacePort")) {
++		return pdSurfPort(id, (task_t)p2, (mach_port_name_t *)p3);
++	}
++
++	PDSurfaceGuard guard;
++	if (name->isEqualTo("PDSurfaceCreate")) {
++		return pdSurfCreateShape((const uint32_t *)p1, (uint32_t *)p2);
++	}
++	if (id >= PD_SURF_MAX || sSurfaces[id].md == NULL) {
++		return kIOReturnNotFound;
++	}
++	PDSurface *sf = &sSurfaces[id];
++	if (name->isEqualTo("PDSurfaceRelease")) {
++		pdSurfRelease(id);
++	} else if (name->isEqualTo("PDSurfaceMemory")) {
++		IOMemoryDescriptor *memory = sf->shared != NULL ? sf->shared : sf->md;
++
++		memory->retain();
++		*(IOMemoryDescriptor **)p2 = memory;
++	} else if (name->isEqualTo("PDSurfaceShared")) {
++		if (sf->sharedToken == 0) {
++			return kIOReturnNotFound;
++		}
++		*(uint64_t *)p2 = sf->sharedToken;
++		if (p3 != NULL) {
++			*(uint64_t *)p3 = sf->sharedSize;
++		}
++	} else if (name->isEqualTo("PDSurfaceWriters")) {
++		*(uint32_t *)p2 = sf->writers;
++	} else if (name->isEqualTo("PDSurfaceShape")) {
++		const uint32_t shape[] = { (uint32_t)sf->width, (uint32_t)sf->height, (uint32_t)sf->bytesPerRow, (uint32_t)sf->format };
++
++		memcpy(p2, shape, sizeof(shape));
++	} else {
++		return kIOReturnUnsupported;
++	}
++	return kIOReturnSuccess;
++}
++
++// the clients that hold surfaces
++static IOSurfaceRootUserClient *sHolders;
++
++// records the reference a create or lookup gave this client
++bool
++IOSurfaceRootUserClient::surfaceHold(uint32_t id)
++{
++	if (fSurfHeld == NULL) {
++		fSurfHeld = (SurfaceHold *)IOMallocZero(PD_SURF_MAX * sizeof(*fSurfHeld));
++		if (fSurfHeld != NULL) {
++			fNextHolder = sHolders;
++			sHolders = this;
++		}
++	}
++	if (fSurfHeld == NULL || fSurfHeld[id].refs == UINT16_MAX) {
++		return false;
++	}
++	fSurfHeld[id].refs++;
++	return true;
++}
++
++// The use counts of a surface in the shared read only record, one for each category
++static uint32_t *
++pdSurfUses(uint32_t id)
++{
++	return (uint32_t *)((uint8_t *)sSurfRegion->getBytesNoCopy() + PD_SURF_RO_BASE + id * PD_SURF_RO_SIZE + 0x18);
++}
++
++// IOSurfaceRoot traps 0 and 1 {id, category}: a process began or ended using a surface. Buffer
++// pools hand a surface out again only when nobody uses it
++void
++IOSurfaceRootUserClient::surfaceUse(uint32_t id, uint32_t category, bool begin)
++{
++	if (id >= PD_SURF_MAX || category > 1 || fSurfHeld == NULL || fSurfHeld[id].refs == 0 || sSurfRegion == NULL) {
++		return;
++	}
++	uint16_t *uses = &fSurfHeld[id].uses[category];
++
++	if (begin && *uses != UINT16_MAX) {
++		++*uses;
++		pdSurfUses(id)[category]++;
++	} else if (!begin && *uses != 0) {
++		--*uses;
++		pdSurfUses(id)[category]--;
++	}
++}
++
++// one reference back, and the client's mappings with its last one
++void
++IOSurfaceRootUserClient::surfaceDrop(uint32_t id)
++{
++	if (id >= PD_SURF_MAX || fSurfHeld == NULL || fSurfHeld[id].refs == 0) {
++		return;
++	}
++	if (fSurfHeld[id].refs == 1) {
++		for (uint32_t category = 0; category < 2; category++) {
++			while (fSurfHeld[id].uses[category] != 0) {
++				surfaceUse(id, category, false);
++			}
++		}
++	}
++	if (--fSurfHeld[id].refs == 0 && fMaps != NULL) {
++		for (uint32_t i = fMaps->getCount(); i-- > 0;) {
++			IOMemoryMap *map = OSDynamicCast(IOMemoryMap, fMaps->getObject(i));
++
++			if (map != NULL && (map->getMemoryDescriptor() == sSurfaces[id].md ||
++			    map->getMemoryDescriptor() == sSurfaces[id].shared)) {
++				fMaps->removeObject(i);
++			}
++		}
++	}
++	pdSurfRelease(id);
++}
++
++IOReturn
++IOSurfaceRootUserClient::surfaceWrite(uint32_t id, bool begin)
++{
++	uint8_t bit = (uint8_t)(1 << (id & 7));
++
++	if (id >= PD_SURF_MAX) {
++		return kIOReturnBadArgument;
++	}
++	if (fSurfWrites == NULL) {
++		fSurfWrites = (uint8_t *)IOMallocZeroData(PD_SURF_MAX / 8);
++		if (fSurfWrites == NULL) {
++			return kIOReturnNoMemory;
++		}
++	}
++	if (begin && !(fSurfWrites[id >> 3] & bit)) {
++		if (sSurfaces[id].md == NULL || !taskHolds(id)) {
++			return kIOReturnNotFound;
++		}
++		fSurfWrites[id >> 3] |= bit;
++		sSurfaces[id].writers++;
++	} else if (!begin && (fSurfWrites[id >> 3] & bit)) {
++		fSurfWrites[id >> 3] &= (uint8_t)~bit;
++		if (sSurfaces[id].writers != 0) {
++			sSurfaces[id].writers--;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++void
++IOSurfaceRootUserClient::surfaceDropAll(void)
++{
++	if (fSurfWrites != NULL) {
++		for (uint32_t id = 0; id < PD_SURF_MAX; id++) {
++			surfaceWrite(id, false);
++		}
++		IOFreeData(fSurfWrites, PD_SURF_MAX / 8);
++		fSurfWrites = NULL;
++	}
++	if (fSurfHeld == NULL) {
++		return;
++	}
++	for (uint32_t id = 0; id < PD_SURF_MAX; id++) {
++		while (fSurfHeld[id].refs != 0) {
++			surfaceDrop(id);
++		}
++	}
++	IOFree(fSurfHeld, PD_SURF_MAX * sizeof(*fSurfHeld));
++	fSurfHeld = NULL;
++	for (IOSurfaceRootUserClient **at = &sHolders; *at != NULL; at = &(*at)->fNextHolder) {
++		if (*at == this) {
++			*at = fNextHolder;
++			break;
++		}
++	}
++}
++
++// a Metal library asks through a connection of its own, the IOSurface framework holds the surface through another
++bool
++IOSurfaceRootUserClient::taskHolds(uint32_t id)
++{
++	for (IOSurfaceRootUserClient *c = sHolders; c != NULL; c = c->fNextHolder) {
++		if (c->fTask == fTask && c->fSurfHeld[id].refs != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++// puts the shared memory where this client has the old memory mapped. The old mapping stays the owner of the
++// addresses and removes them when it goes, one made with kIOMapOverwrite does not
++bool
++IOSurfaceRootUserClient::surfaceRemap(uint32_t id)
++{
++	PDSurface *sf = &sSurfaces[id];
++	uint32_t count = fMaps != NULL ? fMaps->getCount() : 0;
++
++	for (uint32_t i = 0; i < count; i++) {
++		IOMemoryMap *old = OSDynamicCast(IOMemoryMap, fMaps->getObject(i)), *map;
++
++		if (old == NULL || old->getMemoryDescriptor() != sf->md) {
++			continue;
++		}
++		map = sf->shared->createMappingInTask(fTask, old->getAddress(), kIOMapOverwrite | kIOMapUnique, 0,
++		    old->getLength());
++		if (map == NULL) {
++			return false;
++		}
++		fMaps->setObject(map);
++		map->release();
++	}
++	return true;
++}
++
++// The surface's memory becomes the GPU memory token names: what is drawn there is in the surface with no copy
++IOReturn
++IOSurfaceRootUserClient::surfaceShare(uint32_t id, uint64_t token)
++{
++	PDSurface *sf = &sSurfaces[id];
++	OSDictionary *match = IOService::serviceMatching("IOVirtIOGPU");
++	IOService *gpu = match != NULL ? IOService::copyMatchingService(match) : NULL;
++	IOMemoryDescriptor *memory = NULL;
++	OSObject *owner = NULL;
++	IOMemoryMap *map;
++	uint64_t own = 0, size = 0;
++	IOReturn kr;
++
++	OSSafeReleaseNULL(match);
++	if (gpu == NULL) {
++		return kIOReturnNoDevice;
++	}
++	struct { uint64_t token, size; } info = { token, 0 };
++	kr = gpu->callPlatformFunction("PDShareMemory", false, &info, &memory, &owner, NULL);
++	gpu->release();
++	if (kr != kIOReturnSuccess) {
++		return kr;
++	}
++	own = info.token, size = info.size;
++	map = size >= sf->allocSize ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, 0, sf->allocSize) : NULL;
++	if (map == NULL) {
++		OSSafeReleaseNULL(memory);
++		OSSafeReleaseNULL(owner);
++		return kIOReturnNoSpace;
++	}
++	memcpy((void *)map->getVirtualAddress(), sf->md->getBytesNoCopy(), sf->allocSize);
++	sf->shared = memory, sf->sharedOwner = owner, sf->sharedToken = own, sf->sharedSize = size;
++	for (IOSurfaceRootUserClient *c = sHolders; c != NULL; c = c->fNextHolder) {
++		if (c->fSurfHeld[id].refs != 0 && !c->surfaceRemap(id)) {
++			IOLog("PDIOSurface: surface %u keeps its old memory in one process\n", id);
++		}
++	}
++	map->release();
++	return kIOReturnSuccess;
++}
++
+ // copy_all_values (sel 10): {u32 id, u64 0, u8 0} in, out through a descriptor:
+ // 12 bytes {0, 1, 0} then the binary serialized {CreationProperties: creation dict}
+ static IOReturn
+@@ -862,6 +1254,8 @@ pdQueueSwap(const uint8_t *desc, uint32_t len, uint64_t id)
+ 	}
+ 	for (uint32_t i = 0; i < 2 && len >= 0xa0 + i * 4; i++) {
+ 		uint32_t surface;
++		PDSurfaceGuard guard;
++
+ 		memcpy(&surface, desc + 0x9c + i * 4, 4);
+ 		if (surface >= 16 && surface < PD_SURF_MAX && sSurfaces[surface].md) {
+ 			job->layers[i] = sSurfaces[surface];
+@@ -950,9 +1344,18 @@ IOSurfaceRootUserClient::trapIndexed(UInt32 trapIndex, void *p1, void *p2, void
+ {
+ 	drainDirty();
+ 
++	if (trapIndex <= 1 && strcmp(fTag, "IOSurfaceRoot") == 0) {
++		PDSurfaceGuard guard;
++
++		surfaceUse((uint32_t)(uintptr_t)p1, (uint32_t)(uintptr_t)p2, trapIndex == 0);
++		return kIOReturnSuccess;
++	}
+ 	// IOSurfaceRoot traps 4 then 5 {id} come once per holder's release, 5 drops the reference
+-	if (trapIndex == 5 && strcmp(fTag, "IOSurfaceRoot") == 0)
+-		pdSurfRelease((uint32_t)(uintptr_t)p1);
++	if (trapIndex == 5 && strcmp(fTag, "IOSurfaceRoot") == 0) {
++		PDSurfaceGuard guard;
++
++		surfaceDrop((uint32_t)(uintptr_t)p1);
++	}
+ 	// Trap 3 is setPurgeableState {resource id, state, u32 *old}: *old gets the state before the
+ 	// call. Resources start NonVolatile (2), KeepCurrent (1) only queries
+ 	if (trapIndex == 3 && strcmp(fTag, "AppleParavirtGPU") == 0 && p3 != NULL) {
+@@ -1266,7 +1669,12 @@ IOSurfaceRootUserClient::clientClose(void)
+ 		bzero(sFBCallback, sizeof(sFBCallback));
+ 		bzero(sFBRefcon, sizeof(sFBRefcon));
+ 	}
+-	OSSafeReleaseNULL(fMaps);
++	{
++		PDSurfaceGuard guard;
++
++		surfaceDropAll();
++		OSSafeReleaseNULL(fMaps);
++	}
+ 	OSSafeReleaseNULL(fResMaps);
+ 	OSSafeReleaseNULL(fResObj);
+ 	OSSafeReleaseNULL(fShmems);
+@@ -1629,15 +2037,48 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 			args->scalarOutput[0] = pdSurfRegionAddress(this, fTask, &fSurfRegion);
+ 			return args->scalarOutput[0] ? kIOReturnSuccess : kIOReturnNoMemory;
+ 		}
++		// our own: {id} -> {token, size} of the GPU memory behind a surface, {id, token} puts it there
++		if (selector == kPDSurfaceShared && args->scalarInputCount >= 1 && args->scalarOutputCount >= 2) {
++			uint32_t id = (uint32_t)args->scalarInput[0];
++			uint64_t token = args->scalarInputCount >= 2 ? args->scalarInput[1] : 0;
++			PDSurfaceGuard guard;
++			IOReturn kr = kIOReturnSuccess;
++
++			if (args->scalarInput[0] >= PD_SURF_MAX || sSurfaces[id].md == NULL || !taskHolds(id)) {
++				return kIOReturnNotFound;
++			}
++			if (token != 0) {
++				kr = sSurfaces[id].shared != NULL ? kIOReturnBusy : surfaceShare(id, token);
++			}
++			args->scalarOutput[0] = sSurfaces[id].sharedToken;
++			args->scalarOutput[1] = sSurfaces[id].sharedSize;
++			return kr;
++		}
++		// {id, 1} before GPU work that writes a surface is queued, {id, 0} when it is done
++		if (selector == kPDSurfaceWrite && args->scalarInputCount >= 2) {
++			PDSurfaceGuard guard;
++
++			return args->scalarInput[0] < PD_SURF_MAX ?
++			    surfaceWrite((uint32_t)args->scalarInput[0], args->scalarInput[1] != 0) : kIOReturnBadArgument;
++		}
+ 		if (selector == 0 && args->structureInput != NULL && args->structureOutput != NULL) {
+ 			uint32_t id = 0;
+-			IOReturn kr = pdSurfCreate((const uint8_t *)args->structureInput, args->structureInputSize, &id);
++			PDSurfaceGuard guard;
++			IOReturn kr = pdSurfCreateSerialized((const uint8_t *)args->structureInput, args->structureInputSize, &id);
+ 
+ 			if (kr != kIOReturnSuccess) {
+ 				return kr;
+ 			}
+-			return pdSurfReply(this, fTask, &fSurfRegion, &fMaps, id, (uint8_t *)args->structureOutput,
++			if (!surfaceHold(id)) {
++				pdSurfRelease(id);
++				return kIOReturnNoMemory;
++			}
++			kr = pdSurfReply(this, fTask, &fSurfRegion, &fMaps, id, (uint8_t *)args->structureOutput,
+ 			    args->structureOutputSize);
++			if (kr != kIOReturnSuccess) {
++				surfaceDrop(id);
++			}
++			return kr;
+ 		}
+ 		if (selector == 10 && args->structureInput != NULL && args->structureInputSize >= 4 &&
+ 		    args->structureOutputDescriptor != NULL) {
+@@ -1645,6 +2086,7 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 			IOReturn kr;
+ 
+ 			memcpy(&id, args->structureInput, 4);
++			PDSurfaceGuard guard;
+ 			kr = pdSurfCopyValues(id, args->structureOutputDescriptor, &n);
+ 			args->structureOutputDescriptorSize = n;
+ 			return kr;
+@@ -1657,6 +2099,7 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 			OSArray *a = OSDynamicCast(OSArray, obj);
+ 
+ 			memcpy(&id, args->structureInput, 4);
++			PDSurfaceGuard guard;
+ 			if (id < PD_SURF_MAX && sSurfaces[id].values != NULL) {
+ 				if (d != NULL) {
+ 					sSurfaces[id].values->merge(d);
+@@ -1834,12 +2277,18 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 				OSSafeReleaseNULL(obj);
+ 			}
+ 			// a lookup is one more holder, it releases on its own
++			PDSurfaceGuard guard;
+ 			IOReturn kr = pdSurfReply(this, fTask, &fSurfRegion, &fMaps, id,
+ 			    (uint8_t *)args->structureOutput, args->structureOutputSize);
+ 
+-			if (kr == kIOReturnSuccess && id < PD_SURF_MAX && sSurfaces[id].md != NULL)
+-				sSurfaces[id].refs++;
+-			return kr;
++			if (kr != kIOReturnSuccess) {
++				return kr;
++			}
++			if (!surfaceHold(id)) {
++				return kIOReturnNoMemory;
++			}
++			sSurfaces[id].refs++;
++			return kIOReturnSuccess;
+ 		}
+ 		// sel 35 {id, 0} -> scalar port name: IOSurfaceCreateMachPort, how an app hands its
+ 		// window's surface to WindowServer. The port names an OSNumber of the id
+@@ -1849,12 +2298,7 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 			IOReturn kr = kIOReturnNotFound;
+ 
+ 			if (id < PD_SURF_MAX && sSurfaces[id].values != NULL) {
+-				OSNumber *num = OSNumber::withNumber(id, 32);
+-
+-				if (num != NULL) {
+-					kr = IOUserClient::copyPortNameForObjectInTask(fTask, num, &name);
+-					num->release();
+-				}
++				kr = pdSurfPort(id, fTask, &name);
+ 			}
+ 			args->scalarOutput[0] = name;
+ 			return kr;
+@@ -2675,12 +3119,13 @@ IOSurfaceRootUserClient::externalMethodImpl(uint32_t selector, IOExternalMethodA
+ 		if (sDefaultSurface == 0) {
+ 			char plist[512];
+ 			uint32_t id = 0;
++			PDSurfaceGuard guard;
+ 
+ 			snprintf(plist, sizeof(plist), "<dict><key>IOSurfaceWidth</key><integer>%u</integer>"
+ 			    "<key>IOSurfaceHeight</key><integer>%u</integer><key>IOSurfaceBytesPerElement</key><integer>8</integer>"
+ 			    "<key>IOSurfaceBytesPerRow</key><integer>%u</integer><key>IOSurfacePixelFormat</key><integer>%u</integer>"
+ 			    "<key>IOSurfaceName</key><string>IOMFB default surface</string></dict>", w, h, w * 8, 0x52476841u);
+-			kr = pdSurfCreate((const uint8_t *)plist, (uint32_t)strlen(plist) + 1, &id);
++			kr = pdSurfCreateSerialized((const uint8_t *)plist, (uint32_t)strlen(plist) + 1, &id);
+ 			if (kr == kIOReturnSuccess) {
+ 				sDefaultSurface = id;
+ 			}
+diff --git a/src/Kernel/Extensions/Graphics/PDIOSurface/PDIOSurface.h b/src/Kernel/Extensions/Graphics/PDIOSurface/PDIOSurface.h
+index 09a127b0d4c4..006469585261 100644
+--- a/src/Kernel/Extensions/Graphics/PDIOSurface/PDIOSurface.h
++++ b/src/Kernel/Extensions/Graphics/PDIOSurface/PDIOSurface.h
+@@ -46,6 +46,9 @@ class IOSurfaceRoot : public IOService
+ 
+ public:
+ 	virtual bool start(IOService *provider) override;
++	virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3,
++	    void *p4) override;
++	using IOService::callPlatformFunction;
+ 	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+ 	    IOUserClient **handler) override;
+ };
+@@ -411,6 +414,9 @@ struct PendingCompletion { uint64_t queue, block[2], start, end; };
+ 	UInt32 fTrapIndex;              // index of the trap being dispatched
+ 	IOExternalTrap fTrap;
+ 	IOExternalTrap fTraps[kPDTrapSlots]; // one per index: concurrent traps can't share fTrapIndex
++	struct SurfaceHold { uint16_t refs, uses[2]; };
++	uint8_t *fSurfWrites;           // a bit for each surface this client's GPU work writes
++	SurfaceHold *fSurfHeld;         // this client's references to each surface, and its use counts
+ 	OSArray *fShared;               // buffers handed out by clientMemoryForType
+ 	IOBufferMemoryDescriptor *fDirty; // managed buffer dirty ring handed out by trap 257
+ 	IOMemoryMap *fDirtyMap;
+@@ -454,6 +460,15 @@ public:
+ 	void submitRecord(uint32_t queue, const uint8_t *rec);
+ 	void releaseResource(uint32_t id);
+ 	void drainDirty(void);
++	bool surfaceHold(uint32_t id);
++	void surfaceDrop(uint32_t id);
++	void surfaceUse(uint32_t id, uint32_t category, bool begin);
++	void surfaceDropAll(void);
++	IOReturn surfaceWrite(uint32_t id, bool begin);
++	IOReturn surfaceShare(uint32_t id, uint64_t token);
++	bool surfaceRemap(uint32_t id);
++	bool taskHolds(uint32_t id);
++	IOSurfaceRootUserClient *fNextHolder;
+ 	IOBufferMemoryDescriptor *lookupBuffer(const char *key);
+ 	// a texture's memory and the byte offset it starts at, through views, buffer and heap textures
+ 	IOBufferMemoryDescriptor *texMemory(uint32_t id, uint64_t *off);
+@@ -529,8 +544,18 @@ struct PDSurface {
+ 	OSDictionary *values;		// values set through sel 9, handed back beside it
+ 	uint64_t width, height, bytesPerRow, bytesPerElement, allocSize, format;
+ 	uint32_t refs;			// the creator and every lookup, each release trap drops one
++	// GPU memory standing in for md, what keeps it alive, and the token other processes import it with
++	IOMemoryDescriptor *shared;
++	OSObject *sharedOwner;
++	uint64_t sharedToken, sharedSize;
++	uint32_t writers;		// clients whose GPU work on it has not finished
+ };
+-#define PD_SURF_MAX      256
++#define PD_SURF_MAX      4096
++#define PD_SURF_FIRST    16	// Apple's ids start here
++enum { kPDFormatBGRA = 0x42475241 };	// 'BGRA'
++// our own selectors of IOSurfaceRoot
++#define kPDSurfaceShared 0x5044
++#define kPDSurfaceWrite  0x5045
+ extern IOLock *sBridgeLock;
+ void pdBridgeReclaim(void);
+ void pdBridgeRelease(PDBridgeHeader *h);
