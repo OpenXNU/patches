@@ -33,7 +33,7 @@ make xpatch
 Then build a library from your own copy of macOS:
 
 ```shell
-make library INPUT=path/to/library.dylib
+make library NAME=/usr/lib/libz.1.dylib
 ```
 
 The result is placed in `build/libraries`.
