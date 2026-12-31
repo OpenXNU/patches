@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Problem with the translator
+    url: https://github.com/OpenXNU/xpatch/issues
+    about: Report unsupported instructions and wrong translations in the xpatch repository.

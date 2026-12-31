@@ -1,0 +1,44 @@
+name: Bug report
+description: A patch does not apply, does not build or does not work
+labels: [bug]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Kernel patches
+        - xpatch patches
+        - Build scripts
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Include the steps to reproduce the problem and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: 26.6.2
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware or virtual machine
+      placeholder: QEMU 10.1, Intel Core i5-4590, HD 4600
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Build output, kernel log or panic report. Remove serial numbers and other personal data first.
+      render: text

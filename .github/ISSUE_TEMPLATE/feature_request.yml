@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a new patch or an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What does not work today?
+      description: Name the app, library or hardware and the macOS version.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What should change?
+    validations:
+      required: true
