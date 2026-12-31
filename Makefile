@@ -3,10 +3,10 @@
 all: kernel
 
 kernel:
-	scripts/build-kernel.sh
+	tools/build-kernel.sh
 
 xpatch:
-	scripts/install-xpatch.sh
+	tools/install-xpatch.sh
 
 library:
 	@test -n "$(INPUT)" || { echo "usage: make library INPUT=path/to/library.dylib" >&2; exit 1; }
