@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowyQuest <65355034+SnowyQuest@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:39:14 +0300
+Subject: [PATCH] Map a commpage with the layout of arm64
+
+---
+ src/Kernel/xnu/config/MASTER.x86_64           |   1 +
+ src/Kernel/xnu/osfmk/conf/files.x86_64        |   1 +
+ src/Kernel/xnu/osfmk/i386/commpage/commpage.c |  15 +-
+ .../xnu/osfmk/i386/commpage/commpage_arm64.c  | 137 ++++++++++++++++++
+ .../xnu/osfmk/i386/commpage/commpage_arm64.h  |  55 +++++++
+ src/Kernel/xnu/osfmk/vm/vm_shared_region.c    |  33 +++++
+ 6 files changed, 241 insertions(+), 1 deletion(-)
+ create mode 100644 src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.c
+ create mode 100644 src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.h
+
+diff --git a/src/Kernel/xnu/config/MASTER.x86_64 b/src/Kernel/xnu/config/MASTER.x86_64
+index af2e8178a754..968336964d6d 100644
+--- a/src/Kernel/xnu/config/MASTER.x86_64
++++ b/src/Kernel/xnu/config/MASTER.x86_64
+@@ -91,5 +91,6 @@ options     NO_NESTED_PMAP                  # <no_nested_pmap>
+ options		HYPERVISOR				# Apple hypervisor kext support	# <hypervisor>
+ 
+ options     CONFIG_MACH_APPROXIMATE_TIME
++options     CONFIG_QUIESCE_COUNTER
+ 
+ options     CONFIG_SCHED_SMT        # SMT-aware scheduler policies # <config_sched_smt>
+diff --git a/src/Kernel/xnu/osfmk/conf/files.x86_64 b/src/Kernel/xnu/osfmk/conf/files.x86_64
+index d6ca6f41d31e..21af56629ac2 100644
+--- a/src/Kernel/xnu/osfmk/conf/files.x86_64
++++ b/src/Kernel/xnu/osfmk/conf/files.x86_64
+@@ -71,6 +71,7 @@ osfmk/i386/pmCPU.c		standard
+ osfmk/i386/tsc.c		standard
+ 
+ osfmk/i386/commpage/commpage.c	standard
++osfmk/i386/commpage/commpage_arm64.c	standard
+ osfmk/i386/commpage/commpage_asm.s	standard
+ osfmk/i386/commpage/fifo_queues.s	standard
+ 
+diff --git a/src/Kernel/xnu/osfmk/i386/commpage/commpage.c b/src/Kernel/xnu/osfmk/i386/commpage/commpage.c
+index 97d62a1fdb9d..273b7a6761ec 100644
+--- a/src/Kernel/xnu/osfmk/i386/commpage/commpage.c
++++ b/src/Kernel/xnu/osfmk/i386/commpage/commpage.c
+@@ -59,6 +59,7 @@
+ #include <i386/cpuid.h>
+ #include <machine/cpu_capabilities.h>
+ #include <machine/commpage.h>
++#include <i386/commpage/commpage_arm64.h>
+ #include <machine/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map_internal.h>
+@@ -117,7 +118,7 @@ decl_simple_lock_data(static, commpage_active_cpus_lock);
+  *	4. map that entry into the shared comm region map (R-only)
+  */
+ 
+-static  void*
++void*
+ commpage_allocate(
+ 	vm_map_t        submap,                 // commpage32_map or commpage_map64
+ 	size_t          area_used,              // _COMM_PAGE32_AREA_USED or _COMM_PAGE64_AREA_USED
+@@ -631,6 +632,8 @@ commpage_populate( void )
+ #endif
+ 	}
+ 
++	commpage_arm64_populate();
++
+ 	simple_lock_init(&commpage_active_cpus_lock, 0);
+ 
+ 	commpage_update_active_cpus();
+@@ -852,6 +855,7 @@ commpage_set_memory_pressure(
+ 		ip = (uint32_t*) (void *) cp;
+ 		*ip = (uint32_t) pressure;
+ 	}
++	commpage_arm64_update(ARM64_MEMORY_PRESSURE, pressure, 4);
+ }
+ 
+ /* Updated every time a logical CPU goes offline/online */
+@@ -880,6 +884,8 @@ commpage_update_active_cpus(void)
+ 		*ip = (uint8_t) processor_avail_count_user;
+ 	}
+ 
++	commpage_arm64_update(ARM64_ACTIVE_CPUS, processor_avail_count_user, 1);
++
+ 	simple_unlock(&commpage_active_cpus_lock);
+ }
+ 
+@@ -910,6 +916,7 @@ commpage_update_kdebug_state(void)
+ 		saved_data_ptr = (volatile uint32_t *)cp;
+ 		*saved_data_ptr = kdebug_commpage_state();
+ 	}
++	commpage_arm64_update(ARM64_KDEBUG_ENABLE, kdebug_commpage_state(), 4);
+ }
+ 
+ /* Ditto for atm_diagnostic_config */
+@@ -932,6 +939,7 @@ commpage_update_atm_diagnostic_config(uint32_t diagnostic_config)
+ 		saved_data_ptr = (volatile uint32_t *)cp;
+ 		*saved_data_ptr = diagnostic_config;
+ 	}
++	commpage_arm64_update(ARM64_ATM_DIAGNOSTIC_CONFIG, diagnostic_config, 4);
+ }
+ 
+ /*
+@@ -954,6 +962,7 @@ commpage_update_dof(boolean_t enabled)
+ 		cp += (_COMM_PAGE_DTRACE_DOF_ENABLED - _COMM_PAGE32_START_ADDRESS);
+ 		*cp = (enabled ? 1 : 0);
+ 	}
++	commpage_arm64_update(ARM64_DTRACE_DOF_ENABLED, enabled ? 1 : 0, 1);
+ #else
+ 	(void)enabled;
+ #endif
+@@ -979,6 +988,7 @@ commpage_update_dyld_flags(uint64_t value)
+ 		cp += (_COMM_PAGE_DYLD_FLAGS - _COMM_PAGE32_BASE_ADDRESS);
+ 		*(uint64_t *)cp = value;
+ 	}
++	commpage_arm64_update(ARM64_DYLD_FLAGS, value, 8);
+ }
+ 
+ 
+@@ -1019,6 +1029,7 @@ commpage_update_mach_approximate_time(uint64_t abstime)
+ 			    &saved_data, abstime, memory_order_relaxed, memory_order_relaxed);
+ 		}
+ 	}
++	commpage_arm64_update_approximate_time(abstime);
+ #else
+ #pragma unused (abstime)
+ #endif
+@@ -1039,6 +1050,7 @@ commpage_update_mach_continuous_time(uint64_t sleeptime)
+ 		cp += (_COMM_PAGE_CONT_TIMEBASE - _COMM_PAGE32_START_ADDRESS);
+ 		*(uint64_t *)cp = sleeptime;
+ 	}
++	commpage_arm64_update(ARM64_CONT_TIMEBASE, sleeptime, 8);
+ }
+ 
+ void
+@@ -1056,6 +1068,7 @@ commpage_update_boottime(uint64_t boottime)
+ 		cp += (_COMM_PAGE_BOOTTIME_USEC - _COMM_PAGE32_START_ADDRESS);
+ 		*(uint64_t *)cp = boottime;
+ 	}
++	commpage_arm64_update(ARM64_BOOTTIME_USEC, boottime, 8);
+ }
+ 
+ 
+diff --git a/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.c b/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.c
+new file mode 100644
+index 000000000000..313f4ca496f5
+--- /dev/null
++++ b/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.c
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (c) 2026 Open XNU, SPDX-License-Identifier: MIT
++ */
++#include <i386/commpage/commpage_arm64.h>
++#include <i386/machine_routines.h>
++#include <kern/processor.h>
++#include <kern/smr.h>
++#include <machine/cpu_capabilities.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
++#include <string.h>
++#include <vm/vm_map_internal.h>
++#include <vm/vm_map_xnu.h>
++
++#define ARM64_COMMPAGE_VERSION          3
++#define ARM64_NUM_CPUS_SHIFT            16
++#define CPU_TO_CLUSTER_BYTES            256
++
++/* Instructions that the translator supports. Most of these do not exist as features on x86_64. */
++enum : uint64_t {
++	ARM64_FP16              = 0x0000000000000008,
++	ARM64_CACHE_64          = 0x0000000000000020,
++	ARM64_FAST_TLS          = 0x0000000000000080,
++	ARM64_ADVSIMD           = 0x0000000000000100,
++	ARM64_ADVSIMD_HPFPCVT   = 0x0000000000000200,
++	ARM64_VFP               = 0x0000000000000400,
++	ARM64_FMA               = 0x0000000000002000,
++	ARM64_FHM               = 0x0000000000004000,
++	ARM64_CRYPTO            = 0x0000000001000000,
++	ARM64_LSE               = 0x0000000002000000,
++	ARM64_CRC32             = 0x0000000004000000,
++	ARM64_SHA512            = 0x0000000080000000,
++	ARM64_SHA3              = 0x0000000100000000,
++	ARM64_FCMA              = 0x0000000200000000,
++	ARM64_FLAGM             = 0x0000010000000000,
++	ARM64_FLAGM2            = 0x0000020000000000,
++	ARM64_DOTPROD           = 0x0000040000000000,
++	ARM64_RDM               = 0x0000080000000000,
++	ARM64_FRINTTS           = 0x0000400000000000,
++	ARM64_LRCPC             = 0x0001000000000000,
++	ARM64_LRCPC2            = 0x0002000000000000,
++	ARM64_JSCVT             = 0x0004000000000000,
++};
++
++#define ARM64_CAPABILITIES \
++	(ARM64_FP16 | ARM64_CACHE_64 | ARM64_FAST_TLS | ARM64_ADVSIMD | ARM64_ADVSIMD_HPFPCVT | \
++	ARM64_VFP | ARM64_FMA | ARM64_FHM | ARM64_CRYPTO | ARM64_LSE | ARM64_CRC32 | ARM64_SHA512 | \
++	ARM64_SHA3 | ARM64_FCMA | ARM64_FLAGM | ARM64_FLAGM2 | ARM64_DOTPROD | ARM64_RDM | \
++	ARM64_FRINTTS | ARM64_LRCPC | ARM64_LRCPC2 | ARM64_JSCVT)
++
++extern vm_map_t commpage_arm64_map;
++
++static char *fixed_page;
++static char *changeable_page;
++
++void
++commpage_arm64_update(enum arm64_commpage_field field, uint64_t value, size_t size)
++{
++	if (changeable_page == NULL) {
++		return;
++	}
++	char *to = changeable_page + field;
++	switch (size) {
++	case 1:
++		*(volatile uint8_t *)to = (uint8_t)value;
++		break;
++	case 2:
++		*(volatile uint16_t *)(void *)to = (uint16_t)value;
++		break;
++	case 4:
++		*(volatile uint32_t *)(void *)to = (uint32_t)value;
++		break;
++	default:
++		*(volatile uint64_t *)(void *)to = value;
++		break;
++	}
++}
++
++/* Several CPUs can call this at the same time, only the last time counts. */
++void
++commpage_arm64_update_approximate_time(uint64_t abstime)
++{
++	if (changeable_page == NULL) {
++		return;
++	}
++	_Atomic uint64_t *to = (_Atomic uint64_t *)(void *)(changeable_page + ARM64_APPROX_TIME);
++	uint64_t old = os_atomic_load(to, relaxed);
++	if (old < abstime) {
++		os_atomic_cmpxchg(to, old, abstime, relaxed);
++	}
++}
++
++/* These are in both pages. Programs for newer systems read them from the one that is fixed. */
++static void
++set_fixed(enum arm64_commpage_field field, uint32_t value, size_t size)
++{
++	commpage_arm64_update(field, value, size);
++	memcpy(fixed_page + field, &value, size);
++}
++
++void
++commpage_arm64_populate(void)
++{
++	uint8_t clusters[CPU_TO_CLUSTER_BYTES] = {0};
++	char *pages = commpage_allocate(commpage_arm64_map, ARM64_COMMPAGE_SIZE, VM_PROT_READ);
++	uint64_t capabilities = ARM64_CAPABILITIES |
++	    ((uint64_t)machine_info.logical_cpu_max << ARM64_NUM_CPUS_SHIFT);
++
++	bzero(pages, ARM64_COMMPAGE_SIZE);
++	fixed_page = pages;
++	changeable_page = pages + ARM64_COMMPAGE_CHANGEABLE;
++
++	commpage_arm64_update(ARM64_CPU_CAPABILITIES64, capabilities, 8);
++	commpage_arm64_update(ARM64_CPU_CAPABILITIES, capabilities, 4);
++	commpage_arm64_update(ARM64_VERSION, ARM64_COMMPAGE_VERSION, 2);
++	commpage_arm64_update(ARM64_CACHE_LINESIZE, 64, 2);
++	commpage_arm64_update(ARM64_CPU_CLUSTERS, ml_get_cluster_count(), 1);
++	commpage_arm64_update(ARM64_PHYSICAL_CPUS, machine_info.physical_cpu_max, 1);
++	commpage_arm64_update(ARM64_LOGICAL_CPUS, machine_info.logical_cpu_max, 1);
++	commpage_arm64_update(ARM64_MEMORY_SIZE, machine_info.max_mem, 8);
++#ifdef CONFIG_MACH_APPROXIMATE_TIME
++	commpage_arm64_update(ARM64_APPROX_TIME_SUPPORTED, 1, 1);
++#endif
++	set_fixed(ARM64_USER_PAGE_SHIFT_32, PAGE_SHIFT, 1);
++	set_fixed(ARM64_USER_PAGE_SHIFT_64, PAGE_SHIFT, 1);
++	set_fixed(ARM64_KERNEL_PAGE_SHIFT, PAGE_SHIFT, 1);
++	set_fixed(ARM64_DEV_FIRM, PE_i_can_has_debugger(NULL), 4);
++
++	ml_map_cpus_to_clusters(clusters);
++	memcpy(changeable_page + ARM64_CPU_TO_CLUSTER, clusters, sizeof(clusters));
++#if CONFIG_QUIESCE_COUNTER
++	cpu_quiescent_set_storage((_Atomic uint64_t *)(void *)
++	    (changeable_page + ARM64_CPU_QUIESCENT_COUNTER));
++#endif
++	vm_map_seal(commpage_arm64_map, false /* nested_pmap */);
++}
+diff --git a/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.h b/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.h
+new file mode 100644
+index 000000000000..4b26416fd96a
+--- /dev/null
++++ b/src/Kernel/xnu/osfmk/i386/commpage/commpage_arm64.h
+@@ -0,0 +1,55 @@
++/*
++ * A second commpage with the addresses and the layout of arm64, for programs that were translated
++ * from arm64 to x86_64. They read it directly.
++ *
++ * Copyright (c) 2026 Open XNU, SPDX-License-Identifier: MIT
++ */
++#ifndef _I386_COMMPAGE_ARM64_H
++#define _I386_COMMPAGE_ARM64_H
++
++#include <mach/vm_prot.h>
++#include <mach/vm_types.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* The first page cannot change at run time on arm64, the last one can. */
++#define ARM64_COMMPAGE_ADDRESS          0x0000000FFFFF4000ULL
++#define ARM64_COMMPAGE_SIZE             0x9000
++#define ARM64_COMMPAGE_CHANGEABLE       0x8000
++
++/* Places in the page that can change, see osfmk/arm/cpu_capabilities.h. */
++enum arm64_commpage_field {
++	ARM64_CPU_CAPABILITIES64        = 0x010,
++	ARM64_VERSION                   = 0x01E,
++	ARM64_CPU_CAPABILITIES          = 0x020,
++	ARM64_USER_PAGE_SHIFT_32        = 0x024,
++	ARM64_USER_PAGE_SHIFT_64        = 0x025,
++	ARM64_CACHE_LINESIZE            = 0x026,
++	ARM64_CPU_CLUSTERS              = 0x02F,
++	ARM64_MEMORY_PRESSURE           = 0x030,
++	ARM64_ACTIVE_CPUS               = 0x034,
++	ARM64_PHYSICAL_CPUS             = 0x035,
++	ARM64_LOGICAL_CPUS              = 0x036,
++	ARM64_KERNEL_PAGE_SHIFT         = 0x037,
++	ARM64_MEMORY_SIZE               = 0x038,
++	ARM64_DEV_FIRM                  = 0x084,
++	ARM64_DTRACE_DOF_ENABLED        = 0x092,
++	ARM64_CONT_TIMEBASE             = 0x098,
++	ARM64_BOOTTIME_USEC             = 0x0A0,
++	ARM64_APPROX_TIME               = 0x0C0,
++	ARM64_APPROX_TIME_SUPPORTED     = 0x0C8,
++	ARM64_KDEBUG_ENABLE             = 0x100,
++	ARM64_ATM_DIAGNOSTIC_CONFIG     = 0x104,
++	ARM64_DYLD_FLAGS                = 0x160,
++	ARM64_CPU_QUIESCENT_COUNTER     = 0x180,
++	ARM64_CPU_TO_CLUSTER            = 0x200,
++};
++
++extern void commpage_arm64_populate(void);
++extern void commpage_arm64_update(enum arm64_commpage_field field, uint64_t value, size_t size);
++extern void commpage_arm64_update_approximate_time(uint64_t abstime);
++
++/* In commpage.c */
++extern void *commpage_allocate(vm_map_t submap, size_t area_used, vm_prot_t uperm);
++
++#endif /* _I386_COMMPAGE_ARM64_H */
+diff --git a/src/Kernel/xnu/osfmk/vm/vm_shared_region.c b/src/Kernel/xnu/osfmk/vm/vm_shared_region.c
+index 4d88e2f14a6e..fe5dd88c8399 100644
+--- a/src/Kernel/xnu/osfmk/vm/vm_shared_region.c
++++ b/src/Kernel/xnu/osfmk/vm/vm_shared_region.c
+@@ -93,6 +93,10 @@
+ #include <ptrauth.h>
+ #endif /* VM_SHARED_REGION_AUTH */
+ 
++#if defined(__x86_64__)
++#include <i386/commpage/commpage_arm64.h>
++#endif
++
+ /* "dyld" uses this to figure out what the kernel supports */
+ int shared_region_version = 3;
+ 
+@@ -3699,6 +3703,11 @@ SECURITY_READ_ONLY_LATE(vm_named_entry_t) commpage64_entry = NULL;
+ SECURITY_READ_ONLY_LATE(vm_map_t) commpage32_map = VM_MAP_NULL;
+ SECURITY_READ_ONLY_LATE(vm_map_t) commpage64_map = VM_MAP_NULL;
+ 
++#if defined(__x86_64__)
++SECURITY_READ_ONLY_LATE(ipc_port_t) commpage_arm64_handle = IPC_PORT_NULL;
++SECURITY_READ_ONLY_LATE(vm_map_t) commpage_arm64_map = VM_MAP_NULL;
++#endif
++
+ SECURITY_READ_ONLY_LATE(ipc_port_t) commpage_text32_handle = IPC_PORT_NULL;
+ SECURITY_READ_ONLY_LATE(ipc_port_t) commpage_text64_handle = IPC_PORT_NULL;
+ SECURITY_READ_ONLY_LATE(vm_named_entry_t) commpage_text32_entry = NULL;
+@@ -3799,6 +3808,9 @@ vm_commpage_init(void)
+ 	commpage64_entry = mach_memory_entry_from_port(commpage64_handle);
+ 	commpage64_map = commpage64_entry->backing.map;
+ 
++	_vm_commpage_init(&commpage_arm64_handle, ARM64_COMMPAGE_SIZE);
++	commpage_arm64_map = mach_memory_entry_from_port(commpage_arm64_handle)->backing.map;
++
+ #endif /* __i386__ || __x86_64__ */
+ 
+ 	/* populate them according to this specific platform */
+@@ -3899,6 +3911,27 @@ vm_commpage_enter(
+ 			(void *)VM_KERNEL_ADDRPERM(commpage_handle), kr));
+ 	}
+ 
++	if (is64bit) {
++		vm_map_offset_t arm64_address = ARM64_COMMPAGE_ADDRESS;
++
++		kr = mach_vm_map_kernel(
++			map,
++			vm_sanitize_wrap_addr_ref(&arm64_address),
++			ARM64_COMMPAGE_SIZE,
++			0,
++			VM_MAP_KERNEL_FLAGS_FIXED(),
++			commpage_arm64_handle,
++			0,
++			FALSE,
++			VM_PROT_READ,
++			VM_PROT_READ,
++			VM_INHERIT_SHARE);
++		if (kr != KERN_SUCCESS) {
++			SHARED_REGION_TRACE_ERROR(
++				("commpage: arm64 mapping failed 0x%x\n", kr));
++		}
++	}
++
+ 	/* map the comm text page in the task's address space */
+ 	assert(commpage_text_handle != IPC_PORT_NULL);
+ 	kr = mach_vm_map_kernel(

@@ -12,14 +12,19 @@ Subject: [PATCH] Export what the libraries of macOS 27 use
  nix/pkgs/macos27/libobjc.nix                  | 104 +++
  nix/pkgs/macos27/objc-probes.py               |   4 +
  nix/pkgs/macos27/objc4.patch                  | 203 +++++
+ nix/pkgs/toolchain/compiler-rt.nix            |   8 +
  nix/sources.nix                               |  31 +
  nix/system/pd-sets.nix                        |   3 +-
  nix/system/shared.nix                         |   3 +
  nix/system/toolchain.nix                      |   4 +-
  src/Kernel/xnu/bsd/kern/syscalls.master       |   2 +-
+ src/Libraries/dyld4/pd_dyld4_dyld_glue.c      |   3 +
  src/Libraries/dyld4/pd_libdyld4_extras.c      |  48 ++
+ .../dyld4/upstream/libdyld/libdyldGlue.cpp    |   4 +-
  .../libSystem/libc/stdio/FreeBSD/vfprintf.c   |   1 +
- .../libSystem/libplatform/CMakeLists.txt      |  11 +
+ .../libSystem/libc/sys/crt_externs.c          |   5 +-
+ .../libSystem/libmalloc/CMakeLists.txt        |   1 +
+ .../libSystem/libplatform/CMakeLists.txt      |  12 +
  .../AppleFeatures/AppleFeatures.h             |   2 +
  .../libplatform/include/exclavekit/os/lock.h  | 193 +++++
  .../include/exclavekit/os/lock_private.h      | 231 ++++++
@@ -51,28 +56,31 @@ Subject: [PATCH] Export what the libraries of macOS 27 use
  .../libplatform/src/os/script_config.c        |  25 +
  .../libplatform/src/os/security_config.c      | 259 +++++++
  .../libplatform/src/setjmp/arm64/setjmp.s     |   9 +-
- .../libSystem/libplatform/src/simple/asl.c    |   4 +-
- .../libplatform/src/simple/log_simple.c       | 408 ++++++++++
+ .../libSystem/libplatform/src/simple/asl.c    |  14 +-
+ .../libplatform/src/simple/log_simple.c       | 417 +++++++++++
  .../libplatform/src/simple/string_io.c        |  84 ++-
+ .../libplatform/src/string/generic/fls.c      |  23 +
  .../src/string/generic/memcmp_zero.c          | 108 +++
  .../src/string/generic/streaming.c            |  19 +
  .../src/timingsafe/arm64/timingsafe.c         | 124 ++++
  .../src/timingsafe/x86_64/timingsafe.c        |  27 +
  .../src/ucontext/generic/getmcontext.c        |   1 +
- .../libSystem/libsystem_kernel/CMakeLists.txt |  31 +
+ .../libSystem/libsystem_kernel/CMakeLists.txt |  32 +
  .../libsystem_kernel/mach/mach_port.c         |  54 +-
  .../libSystem/libsystem_kernel/mach/mach_vm.c | 365 ++++++++-
  .../wrappers/_libkernel_init.c                |   6 +
  .../wrappers/_libkernel_init.h                |  53 +-
  .../libsystem_kernel/wrappers/descriptors.c   |  83 +++
- .../wrappers/exclaves_unsupported.c           |  41 +
+ .../wrappers/exclaves_unsupported.c           |  44 ++
  .../wrappers/getiopolicy_np.c                 |  13 +
+ .../wrappers/libproc/libproc.c                |  37 +
  .../wrappers/open_dprotected_np.c             |  43 ++
  .../libsystem_kernel/wrappers/persona.c       |   9 +
  .../wrappers/spawn/posix_spawn.c              | 701 ++++++++++++++----
  .../libsystem_kernel/wrappers/spawn/spawn.h   |  14 +-
  .../wrappers/spawn/spawn_private.h            |  44 +-
  .../libsystem_kernel/wrappers/work_interval.c |  96 +++
+ .../libSystem/pthread/CMakeLists.txt          |   1 +
  .../pthread/include/pthread/pthread.h         | 174 ++++-
  .../pthread/include/pthread/pthread_spis.h    |   2 +-
  .../private/pthread/dependency_private.h      |   1 +
@@ -98,9 +106,9 @@ Subject: [PATCH] Export what the libraries of macOS 27 use
  .../libSystem/pthread/src/pthread_tsd.c       |  35 +-
  src/Libraries/libSystem/pthread/src/qos.c     |  78 +-
  .../libSystem/pthread/src/types_internal.h    |   9 +-
- .../libSystem/stub/libSystem.exports          | 323 ++++++++
+ .../libSystem/stub/libSystem.exports          | 359 +++++++++
  src/Libraries/libsystem_trace/log.c           |   7 -
- 96 files changed, 6083 insertions(+), 352 deletions(-)
+ 104 files changed, 6220 insertions(+), 357 deletions(-)
  create mode 100644 nix/pkgs/macos27/include/System/pthread_machdep.h
  create mode 100644 nix/pkgs/macos27/include/objc_compat.h
  create mode 100644 nix/pkgs/macos27/include/os/feature_private.h
@@ -125,6 +133,7 @@ Subject: [PATCH] Export what the libraries of macOS 27 use
  create mode 100644 src/Libraries/libSystem/libplatform/src/os/script_config.c
  create mode 100644 src/Libraries/libSystem/libplatform/src/os/security_config.c
  create mode 100644 src/Libraries/libSystem/libplatform/src/simple/log_simple.c
+ create mode 100644 src/Libraries/libSystem/libplatform/src/string/generic/fls.c
  create mode 100644 src/Libraries/libSystem/libplatform/src/string/generic/memcmp_zero.c
  create mode 100644 src/Libraries/libSystem/libplatform/src/string/generic/streaming.c
  create mode 100644 src/Libraries/libSystem/libplatform/src/timingsafe/arm64/timingsafe.c
@@ -540,6 +549,25 @@ index 000000000000..c6e74b4e4477
 + }
 + 
 + #if SUPPORT_FIXUP
+diff --git a/nix/pkgs/toolchain/compiler-rt.nix b/nix/pkgs/toolchain/compiler-rt.nix
+index 7532b1d6c538..2d3dbd56648b 100644
+--- a/nix/pkgs/toolchain/compiler-rt.nix
++++ b/nix/pkgs/toolchain/compiler-rt.nix
+@@ -129,6 +129,14 @@ stdenv.mkDerivation {
+     fi
+     cp "$found" $out/lib/libcompiler_rt.a
+     echo "compiler-rt: staged $found as libcompiler_rt.a"
++  '' + lib.optionalString (targetArch == "x86_64") ''
++    # C code with cleanups needs it, but the Darwin build leaves it out
++    ${darwinCrossToolchain}/bin/${toolchainTriple}-clang $commonFlags -O2 -fPIC \
++      -c compiler-rt/lib/builtins/gcc_personality_v0.c -o gcc_personality_v0.c.o
++    lipo "$found" -thin ${targetArch} -output thin.a
++    ${darwinCrossToolchain}/bin/${toolchainTriple}-ar r thin.a gcc_personality_v0.c.o
++    cp -f thin.a $out/lib/libcompiler_rt.a
++  '' + ''
+     ${nativeMesonTools}/bin/otool -h "$found" || true
+ 
+     runHook postInstall
 diff --git a/nix/sources.nix b/nix/sources.nix
 index 6f6a2065df85..2ba1adce64e7 100644
 --- a/nix/sources.nix
@@ -659,6 +687,20 @@ index 7364f02e6eb8..a67f1154c57a 100644
  60	AUE_UMASK	ALL	{ int umask(int newmask); }
  61	AUE_CHROOT	ALL	{ int chroot(user_addr_t path); }
  62	AUE_NULL	ALL	{ int nosys(void); }   { old fstat }
+diff --git a/src/Libraries/dyld4/pd_dyld4_dyld_glue.c b/src/Libraries/dyld4/pd_dyld4_dyld_glue.c
+index 5d3700cdd40c..ec8381cb73e6 100644
+--- a/src/Libraries/dyld4/pd_dyld4_dyld_glue.c
++++ b/src/Libraries/dyld4/pd_dyld4_dyld_glue.c
+@@ -26,6 +26,9 @@ sandbox_check(int pid, const char *operation, unsigned int type, ...)
+ 	return 0;
+ }
+ 
++// libdyld defines it for all other libraries
++char **environ;
++
+ // libc's printf extension tables allocate with calloc, dyld's malloc is the one it links
+ void *
+ calloc(size_t count, size_t size)
 diff --git a/src/Libraries/dyld4/pd_libdyld4_extras.c b/src/Libraries/dyld4/pd_libdyld4_extras.c
 index 7970b708f3e5..8aa55037bd79 100644
 --- a/src/Libraries/dyld4/pd_libdyld4_extras.c
@@ -722,6 +764,21 @@ index 7970b708f3e5..8aa55037bd79 100644
 +{
 +	return false;
 +}
+diff --git a/src/Libraries/dyld4/upstream/libdyld/libdyldGlue.cpp b/src/Libraries/dyld4/upstream/libdyld/libdyldGlue.cpp
+index 0cfd6f2f4731..ef3b901441f0 100644
+--- a/src/Libraries/dyld4/upstream/libdyld/libdyldGlue.cpp
++++ b/src/Libraries/dyld4/upstream/libdyld/libdyldGlue.cpp
+@@ -1203,8 +1203,8 @@ void _dyld_call_with_writable_tpro_memory(void (*func)(void*), void* ctx) {
+ int          NXArgc     = 0;
+ const char** NXArgv     = nullptr;
+ #if __PUREDARWIN__
+-// PureDarwin's libsystem_c owns environ, libc reads it directly
+-extern "C" char** environ;
++static char* empty_environ[] = { nullptr };
++char**       environ    = empty_environ;
+ #else
+       char** environ    = nullptr;
+ #endif
 diff --git a/src/Libraries/libSystem/libc/stdio/FreeBSD/vfprintf.c b/src/Libraries/libSystem/libc/stdio/FreeBSD/vfprintf.c
 index 2c4f5448820f..771fde9c593d 100644
 --- a/src/Libraries/libSystem/libc/stdio/FreeBSD/vfprintf.c
@@ -734,11 +791,54 @@ index 2c4f5448820f..771fde9c593d 100644
  
  #include <ctype.h>
  #include <limits.h>
+diff --git a/src/Libraries/libSystem/libc/sys/crt_externs.c b/src/Libraries/libSystem/libc/sys/crt_externs.c
+index 9d015ec61997..8fb3bf9244ab 100644
+--- a/src/Libraries/libSystem/libc/sys/crt_externs.c
++++ b/src/Libraries/libSystem/libc/sys/crt_externs.c
+@@ -48,8 +48,7 @@ DECLARE_VAR(_mh_execute_header, struct mach_header);
+ DECLARE_PROGNAME(__progname, char *);
+ 
+ #if defined(PUREDARWIN_EARLY_USERLAND) && defined(__DYNAMIC__)
+-static char *pd_empty_environ[1] = { NULL };
+-char **environ = pd_empty_environ;
++extern char **environ;
+ #endif
+ 
+ char ***_NSGetArgv(void) {
+@@ -108,7 +107,7 @@ _program_vars_init(const struct ProgramVars* vars) {
+     NXArgv_pointer		= vars->NXArgvPtr;
+     NXArgc_pointer		= vars->NXArgcPtr;
+ #if defined(PUREDARWIN_EARLY_USERLAND)
+-    /* Never NULL - callers iterate this without checking; see pd_empty_environ. */
++    /* Never NULL - callers iterate this without checking. */
+     if (vars->environPtr != NULL && *vars->environPtr != NULL) {
+ 	environ			= *vars->environPtr;
+     }
+diff --git a/src/Libraries/libSystem/libmalloc/CMakeLists.txt b/src/Libraries/libSystem/libmalloc/CMakeLists.txt
+index d4509e1ef218..046b68a652de 100644
+--- a/src/Libraries/libSystem/libmalloc/CMakeLists.txt
++++ b/src/Libraries/libSystem/libmalloc/CMakeLists.txt
+@@ -12,6 +12,7 @@ add_library(libmalloc_static STATIC EXCLUDE_FROM_ALL
+     src/malloc.c
+     src/malloc_common.c
+     src/malloc_printf.c
++    ../libc/stdlib/FreeBSD/reallocf.c
+     src/magazine_malloc.c
+     src/magazine_large.c
+     src/magazine_medium.c
 diff --git a/src/Libraries/libSystem/libplatform/CMakeLists.txt b/src/Libraries/libSystem/libplatform/CMakeLists.txt
-index 99ceea47d52f..08b78d20356e 100644
+index 99ceea47d52f..91fd852055e6 100644
 --- a/src/Libraries/libSystem/libplatform/CMakeLists.txt
 +++ b/src/Libraries/libSystem/libplatform/CMakeLists.txt
-@@ -135,6 +135,14 @@ target_sources(libplatform_static PRIVATE
+@@ -116,6 +116,7 @@ target_sources(libplatform_static PRIVATE
+     src/string/generic/ffsll.c
+     src/string/generic/pd_ffsl.c
+     src/string/generic/flsll.c
++    src/string/generic/fls.c
+     src/string/generic/flsl.c
+     src/string/generic/memccpy.c
+     src/string/generic/memchr.c
+@@ -135,6 +136,14 @@ target_sources(libplatform_static PRIVATE
      src/simple/getenv.c
      src/simple/asl.c
      src/simple/string_io.c
@@ -753,7 +853,7 @@ index 99ceea47d52f..08b78d20356e 100644
      src/os/lock.c
      src/os/sync_wait_on_address.c
      src/os/alloc_once.c
-@@ -160,6 +168,7 @@ target_include_directories(libplatform_static PRIVATE
+@@ -160,6 +169,7 @@ target_include_directories(libplatform_static PRIVATE
      ${CMAKE_CURRENT_SOURCE_DIR}/internal
      ${CMAKE_CURRENT_SOURCE_DIR}/src/os
      ${CMAKE_CURRENT_SOURCE_DIR}/src/os/resolver
@@ -761,7 +861,7 @@ index 99ceea47d52f..08b78d20356e 100644
      # os/tsd.h, gethostuuid.h and the userspace mach/* headers (vm_page_size.h)
      # live in libsystem_kernel.
      ${CMAKE_CURRENT_SOURCE_DIR}/../libsystem_kernel/os
-@@ -213,6 +222,8 @@ if(PUREDARWIN_RISCV64)
+@@ -213,6 +223,8 @@ if(PUREDARWIN_RISCV64)
          src/ucontext/riscv/_setcontext.s
          PROPERTIES LANGUAGE ASM COMPILE_FLAGS "-x assembler-with-cpp")
  endif()
@@ -3097,7 +3197,7 @@ index 02b79bd8c7ca..19d10321540f 100644
  /* void siglongjmp(sigjmp_buf env, int val); */
  ENTRY_POINT(_siglongjmp)
 diff --git a/src/Libraries/libSystem/libplatform/src/simple/asl.c b/src/Libraries/libSystem/libplatform/src/simple/asl.c
-index 6e58e0907cdd..1d5733177023 100644
+index 6e58e0907cdd..9d1a3cc3c5fa 100644
 --- a/src/Libraries/libSystem/libplatform/src/simple/asl.c
 +++ b/src/Libraries/libSystem/libplatform/src/simple/asl.c
 @@ -81,7 +81,7 @@ static struct asl_context* _simple_asl_get_context(void);
@@ -3109,21 +3209,31 @@ index 6e58e0907cdd..1d5733177023 100644
  
  /*
   * Simplified ASL log interface; does not use malloc.  Unfortunately, this
-@@ -138,7 +138,7 @@ _simple_asl_connect_once(void * __unused once_arg)
+@@ -138,7 +138,17 @@ _simple_asl_connect_once(void * __unused once_arg)
  	ctx->asl_fd = _simple_asl_connect(ASL_LOG_PATH);
  }
  
 -static int
++__attribute__((visibility("hidden")))
++void
++_simple_asl_reconnect(void)
++{
++	struct asl_context *ctx = _simple_asl_get_context();
++	if (_simple_asl_get_fd() < 0) {
++		ctx->asl_fd = _simple_asl_connect(ASL_LOG_PATH);
++	}
++}
++
 +int
  _simple_asl_get_fd(void)
  {
  	struct asl_context *ctx = _simple_asl_get_context();
 diff --git a/src/Libraries/libSystem/libplatform/src/simple/log_simple.c b/src/Libraries/libSystem/libplatform/src/simple/log_simple.c
 new file mode 100644
-index 000000000000..dc718ddd1015
+index 000000000000..4d0062428c99
 --- /dev/null
 +++ b/src/Libraries/libSystem/libplatform/src/simple/log_simple.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,417 @@
 +/*
 + * Copyright (c) 2020 Apple Computer, Inc. All rights reserved.
 + *
@@ -3292,6 +3402,15 @@ index 000000000000..dc718ddd1015
 +
 +extern int
 +_simple_asl_get_fd(void); // From asl.c
++
++extern void
++_simple_asl_reconnect(void); // From asl.c
++
++void
++_os_log_simple_reinit_4launchd(void)
++{
++	_simple_asl_reconnect();
++}
 +
 +extern ssize_t
 +__sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
@@ -3672,6 +3791,35 @@ index 2f7a22523d3e..909eba4db486 100644
 +	va_end(ap);
 +	return ret;
 +}
+diff --git a/src/Libraries/libSystem/libplatform/src/string/generic/fls.c b/src/Libraries/libSystem/libplatform/src/string/generic/fls.c
+new file mode 100644
+index 000000000000..3a80b8067e5e
+--- /dev/null
++++ b/src/Libraries/libSystem/libplatform/src/string/generic/fls.c
+@@ -0,0 +1,23 @@
++/* The open source libplatform only contains the variants for long and long long. */
++#include <TargetConditionals.h>
++#include <sys/cdefs.h>
++#include <strings.h>
++
++int
++fls(int mask)
++{
++#if __has_builtin(__builtin_fls)
++	return __builtin_fls(mask);
++#elif __has_builtin(__builtin_clz)
++	if (mask == 0)
++		return (0);
++	return (sizeof(mask) << 3) - __builtin_clz(mask);
++#else
++	int bit;
++	if (mask == 0)
++		return (0);
++	for (bit = 1; mask != 1; bit++)
++		mask = (unsigned int)mask >> 1;
++	return (bit);
++#endif
++}
 diff --git a/src/Libraries/libSystem/libplatform/src/string/generic/memcmp_zero.c b/src/Libraries/libSystem/libplatform/src/string/generic/memcmp_zero.c
 new file mode 100644
 index 000000000000..a66909fb859b
@@ -3987,10 +4135,10 @@ index aedf9cd50677..402deea41867 100644
  #include <strings.h>
  #include <stdint.h>
 diff --git a/src/Libraries/libSystem/libsystem_kernel/CMakeLists.txt b/src/Libraries/libSystem/libsystem_kernel/CMakeLists.txt
-index 86674f45cdde..4bf1a4120944 100644
+index 86674f45cdde..9d2d96a707a5 100644
 --- a/src/Libraries/libSystem/libsystem_kernel/CMakeLists.txt
 +++ b/src/Libraries/libSystem/libsystem_kernel/CMakeLists.txt
-@@ -229,6 +229,37 @@ target_sources(libsystem_kernel_static PRIVATE
+@@ -229,6 +229,38 @@ target_sources(libsystem_kernel_static PRIVATE
      os/alloc_once.c
      os/log_data.c
  )
@@ -3998,6 +4146,7 @@ index 86674f45cdde..4bf1a4120944 100644
 +    set(_xnu_libsyscall ${PUREDARWIN_SOURCE_DIR}/src/Kernel/xnu/libsyscall)
 +    target_sources(libsystem_kernel_static PRIVATE
 +        ${_xnu_libsyscall}/mach/vm_reclaim.c
++        ${_xnu_libsyscall}/wrappers/event_wrappers.c
 +        ${_xnu_libsyscall}/wrappers/kern_debug.c
 +        ${_xnu_libsyscall}/wrappers/statfs_ext.c
 +        ${_xnu_libsyscall}/wrappers/skywalk/cpu_copy_in_cksum.s
@@ -4693,10 +4842,10 @@ index 000000000000..0cbb03f3c82b
 +}
 diff --git a/src/Libraries/libSystem/libsystem_kernel/wrappers/exclaves_unsupported.c b/src/Libraries/libSystem/libsystem_kernel/wrappers/exclaves_unsupported.c
 new file mode 100644
-index 000000000000..1ad4e5e041c0
+index 000000000000..7119f3c7bb00
 --- /dev/null
 +++ b/src/Libraries/libSystem/libsystem_kernel/wrappers/exclaves_unsupported.c
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,44 @@
 +/*
 + * Exclaves exist only on Apple silicon.
 + */
@@ -4716,8 +4865,11 @@ index 000000000000..1ad4e5e041c0
 +UNSUPPORTED(exclaves_audio_buffer_copyout)
 +UNSUPPORTED(exclaves_audio_buffer_copyout_with_status)
 +UNSUPPORTED(exclaves_audio_buffer_create)
++UNSUPPORTED(exclaves_boot)
 +UNSUPPORTED(exclaves_c2cc_recv_loop)
 +UNSUPPORTED(exclaves_conclave_enable_c2cc_recv)
++UNSUPPORTED(exclaves_daemon_notification_deregister)
++UNSUPPORTED(exclaves_daemon_notification_register)
 +UNSUPPORTED(exclaves_device_state)
 +UNSUPPORTED(exclaves_endpoint_call)
 +UNSUPPORTED(exclaves_exsurfaceroot_connection_create)
@@ -4759,6 +4911,54 @@ index 01d462b4954b..1c21b227d83b 100644
 +{
 +	return setiopolicy_np(iotype, scope, IOPOL_DEFAULT);
 +}
+diff --git a/src/Libraries/libSystem/libsystem_kernel/wrappers/libproc/libproc.c b/src/Libraries/libSystem/libsystem_kernel/wrappers/libproc/libproc.c
+index 0520843ef85c..1eaf8b54deaf 100644
+--- a/src/Libraries/libSystem/libsystem_kernel/wrappers/libproc/libproc.c
++++ b/src/Libraries/libSystem/libsystem_kernel/wrappers/libproc/libproc.c
+@@ -444,6 +444,43 @@ proc_terminate(pid_t pid, int *sig)
+ 	return 0;
+ }
+ 
++int
++proc_signal_delegate(audit_token_t instigator, audit_token_t target, int sig)
++{
++	struct proc_delegated_signal_info args = {
++		.instigator = instigator,
++		.target = target,
++	};
++	int retval = __proc_info(PROC_INFO_CALL_DELEGATE_SIGNAL, 0, sig, 0, &args, sizeof(struct proc_delegated_signal_info));
++	if (retval == -1) {
++		return errno;
++	}
++
++	return 0;
++}
++
++int
++proc_terminate_delegate(audit_token_t instigator, audit_token_t target, int *sig)
++{
++	struct proc_delegated_signal_info args = {
++		.instigator = instigator,
++		.target = target,
++	};
++
++	if (!sig) {
++		return EINVAL;
++	}
++
++	int retval = __proc_info(PROC_INFO_CALL_DELEGATE_TERMINATE, 0, 0, 0, &args, sizeof(struct proc_delegated_signal_info));
++	if (retval == -1) {
++		return errno;
++	}
++
++	// Retval contains the type of signal that was sent, either SIGKILL or SIGTERM
++	*sig = retval;
++	return 0;
++}
++
+ /*
+  * XXX the _fatal() variant both checks for an existing monitor
+  * (with important policy effects on first party background apps)
 diff --git a/src/Libraries/libSystem/libsystem_kernel/wrappers/open_dprotected_np.c b/src/Libraries/libSystem/libsystem_kernel/wrappers/open_dprotected_np.c
 index 35a4d93bd92d..c952e14fe2a4 100644
 --- a/src/Libraries/libSystem/libsystem_kernel/wrappers/open_dprotected_np.c
@@ -5973,6 +6173,18 @@ index 89d2d0cce907..d1af6befd966 100644
 +{
 +	bzero(data, size < TELEMETRY_BYTES ? size : TELEMETRY_BYTES);
 +}
+diff --git a/src/Libraries/libSystem/pthread/CMakeLists.txt b/src/Libraries/libSystem/pthread/CMakeLists.txt
+index 23239017c7bd..09aa5645e357 100644
+--- a/src/Libraries/libSystem/pthread/CMakeLists.txt
++++ b/src/Libraries/libSystem/pthread/CMakeLists.txt
+@@ -74,6 +74,7 @@ target_sources(pthread_full_static PRIVATE
+     src/pthread_rwlock.c
+     src/pthread_tsd.c
+     src/pthread_cancelable.c
++    src/pthread_cwd.c
+     src/pthread_atfork.c
+     src/pthread_dependency.c
+     src/pthread_asm.s
 diff --git a/src/Libraries/libSystem/pthread/include/pthread/pthread.h b/src/Libraries/libSystem/pthread/include/pthread/pthread.h
 index ddf4ae96a182..5cc8ada78447 100644
 --- a/src/Libraries/libSystem/pthread/include/pthread/pthread.h
@@ -8600,10 +8812,10 @@ index 858d94fdf48c..8874d7cdeeb1 100644
  };
  typedef struct pthread_globals_s *pthread_globals_t;
 diff --git a/src/Libraries/libSystem/stub/libSystem.exports b/src/Libraries/libSystem/stub/libSystem.exports
-index 7aef39d8d959..71e5cbe0a92e 100644
+index 7aef39d8d959..938774f7234b 100644
 --- a/src/Libraries/libSystem/stub/libSystem.exports
 +++ b/src/Libraries/libSystem/stub/libSystem.exports
-@@ -3254,3 +3254,326 @@ _get_edata
+@@ -3254,3 +3254,362 @@ _get_edata
  _OSAtomicXor32Barrier
  _OSAtomicXor32Orig
  _OSAtomicXor32OrigBarrier
@@ -8930,6 +9142,42 @@ index 7aef39d8d959..71e5cbe0a92e 100644
 +_pthread_install_workgroup_functions_np
 +_pthread_prefer_alternate_cluster_self
 +_pthread_set_timeshare_self
++__os_log_simple_reinit_4launchd
++__os_log_simple_send
++__simple_vsnprintf
++_coalition_create
++_coalition_info_set_name
++_coalition_ledger_set_logical_writes_limit
++_coalition_reap
++_coalition_terminate
++_exclaves_boot
++_exclaves_daemon_notification_deregister
++_exclaves_daemon_notification_register
++_mach_host_special_port_description
++_mach_host_special_port_for_id
++_mach_port_assert_attributes
++_mach_task_special_port_description
++_mach_task_special_port_for_id
++_macx_triggers
++_os_log_simple_now
++_panic_init
++_pivot_root
++_posix_spawnattr_set_conclave_id_np
++_posix_spawnattr_set_darwin_role_np
++_posix_spawnattr_set_importancewatch_port_np
++_posix_spawnattr_set_jetsam_ttr_np
++_posix_spawnattr_set_launch_type_np
++_posix_spawnattr_set_persona_gid_np
++_posix_spawnattr_set_persona_np
++_posix_spawnattr_set_persona_uid_np
++_posix_spawnattr_set_registered_ports_np
++_posix_spawnattr_setcoalition_np
++_posix_spawnattr_setjetsam_ext
++_proc_signal_delegate
++_proc_terminate_delegate
++_record_system_event_as_kernel
++_usrctl
++___gcc_personality_v0
 diff --git a/src/Libraries/libsystem_trace/log.c b/src/Libraries/libsystem_trace/log.c
 index fa28ee534470..3e1c8ec57166 100644
 --- a/src/Libraries/libsystem_trace/log.c
