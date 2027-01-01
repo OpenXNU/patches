@@ -12,7 +12,7 @@ build_library() {
 	[ ! -e "$output" ] || return 0
 	log=$root/build/logs$1.log
 	mkdir -p "${output%/*}" "${log%/*}"
-	if xpatch --cache "$cache" $native build --jobs 1 --cpu any --call-undeclared \
+	if xpatch --cache "$cache" $native build --jobs 1 --call-undeclared \
 		--trap-unsupported "$1" "$root/macos-patches" "$output.partial" >"$log" 2>&1; then
 		mv "$output.partial" "$output"
 		echo "built  $1"

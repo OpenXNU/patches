@@ -32,7 +32,7 @@ $(CACHE):
 library: $(CACHE)
 	@test -n "$(NAME)" || { echo "usage: make library NAME=/usr/lib/libz.1.dylib" >&2; exit 1; }
 	mkdir -p "build/libraries$(dir $(NAME))"
-	$(XPATCH) build --cpu any --call-undeclared --trap-unsupported \
+	$(XPATCH) build --call-undeclared --trap-unsupported \
 		"$(NAME)" macos-patches "build/libraries$(NAME)"
 
 system: $(CACHE)
