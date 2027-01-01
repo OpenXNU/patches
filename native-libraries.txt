@@ -1,0 +1,8 @@
+/usr/lib/libobjc.A.dylib
+/usr/lib/objc/libobjcMsgSend.dylib
+/usr/lib/system/libdyld.dylib
+/usr/lib/system/libsystem_kernel.dylib
+/usr/lib/system/libsystem_platform.dylib
+/usr/lib/system/libsystem_pthread.dylib
+/usr/lib/system/libcompiler_rt.dylib
+/usr/lib/system/libunwind.dylib

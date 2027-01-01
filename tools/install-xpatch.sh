@@ -2,7 +2,7 @@
 set -eu
 
 repo=https://github.com/OpenXNU/xpatch.git
-rev=06906fe6a3786d549fe3ae8bd8f4dd50362bdc54
+rev=2ff6096e4eeffd36b4b36bac0e76b5c729e3f84d
 
 missing=
 for tool in cargo git clang ld64.lld; do

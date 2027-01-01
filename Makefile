@@ -1,6 +1,7 @@
 VERSION ?= 27.3.1
 CACHE = build/macos-$(VERSION)/dyld_shared_cache_arm64e
-XPATCH = xpatch --cache $(CACHE)
+NATIVE = $(addprefix --native-library ,$(shell cat native-libraries.txt))
+XPATCH = xpatch --cache $(CACHE) $(NATIVE)
 ONLY ?= /
 JOBS ?= 1
 
@@ -31,7 +32,8 @@ $(CACHE):
 library: $(CACHE)
 	@test -n "$(NAME)" || { echo "usage: make library NAME=/usr/lib/libz.1.dylib" >&2; exit 1; }
 	mkdir -p "build/libraries$(dir $(NAME))"
-	$(XPATCH) build --cpu any --call-undeclared "$(NAME)" macos-patches "build/libraries$(NAME)"
+	$(XPATCH) build --cpu any --call-undeclared --trap-unsupported \
+		"$(NAME)" macos-patches "build/libraries$(NAME)"
 
 system: $(CACHE)
 	tools/build-system.sh $(CACHE) "$(ONLY)" $(JOBS)
